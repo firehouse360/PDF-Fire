@@ -171,7 +171,13 @@ void PDFDocumentReader::checkHeader(const QByteArray& buffer)
 
 PDFInteger PDFDocumentReader::findXrefTableOffset(const QByteArray& buffer)
 {
-    const int startXRefPosition = findFromEnd(PDF_START_OF_XREF_MARK, buffer, PDF_FOOTER_SCAN_LIMIT);
+    int startXRefPosition = findFromEnd(PDF_START_OF_XREF_MARK, buffer, PDF_FOOTER_SCAN_LIMIT);
+    if (startXRefPosition == FIND_NOT_FOUND_RESULT && m_permissive)
+    {
+        // PDF Fire: some web servers append their HTML page after %%EOF (seen: FEMA certificates,
+        // 16 KB of HTML). Like poppler and qpdf, look for the last startxref in the whole file.
+        startXRefPosition = findFromEnd(PDF_START_OF_XREF_MARK, buffer, buffer.size());
+    }
     if (startXRefPosition == FIND_NOT_FOUND_RESULT)
     {
         throw PDFException(tr("Start of object reference table not found."));
@@ -815,6 +821,13 @@ PDFDocument PDFDocumentReader::readDamagedDocumentFromBuffer(const QByteArray& b
                 PDFObjectStorage::Entry& entry = objects[reference.objectNumber];
                 entry.generation = reference.generation;
                 entry.object = qMove(objectItem.second);
+
+                // PDF Fire: restored objects must be decrypted too - before, a damaged
+                // encrypted file opened with every stream still encrypted (blank pages).
+                PDFXRefTable::Entry occupiedEntry;
+                occupiedEntry.reference = reference;
+                occupiedEntry.type = PDFXRefTable::EntryType::Occupied;
+                occupiedEntries.push_back(occupiedEntry);
             }
         }
 

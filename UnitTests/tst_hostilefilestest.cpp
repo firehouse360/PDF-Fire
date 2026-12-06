@@ -83,6 +83,7 @@ private slots:
     void parserNestingDepth();
     void pageTreeDepth();
     void formFieldCycle();
+    void encryptedWithTrailingJunk();
     void cidFontHugeWidthRange();
     void passwordProtectedSignAndIncrementalSave();
     void pkcs12HugeIterationCount();
@@ -566,6 +567,56 @@ void HostileFilesTest::formFieldCycle()
     QCOMPARE(result, PDFDocumentReader::Result::OK);
     const PDFForm deepForm = PDFForm::parse(&deepDocument, deepDocument.getCatalog()->getFormObject());
     QCOMPARE(deepForm.getFormFields().size(), size_t(1));
+}
+
+void HostileFilesTest::encryptedWithTrailingJunk()
+{
+    // A FEMA certificate (AES-128, empty user password) came with the web server's HTML
+    // page appended after %%EOF. PDF Fire only looked for startxref in the last 1024
+    // bytes, fell back to recovery, and recovery never decrypted the objects - the page
+    // was blank ("Error decompressing by flate method").
+    // Fixture: made with qpdf --encrypt "" owner 128 --use-aes=y; object 4 = page content.
+    const QByteArray encrypted = QByteArray::fromBase64(
+        "JVBERi0xLjcKJb/3ov4KMSAwIG9iago8PCAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoK"
+        "PDwgL0NvdW50IDEgL0tpZHMgWyAzIDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMg"
+        "NCAwIFIgL01lZGlhQm94IFsgMCAwIDEwMCAxMDAgXSAvUGFyZW50IDIgMCBSIC9UeXBlIC9QYWdlID4+CmVuZG9iago0IDAg"
+        "b2JqCjw8IC9GaWx0ZXIgL0ZsYXRlRGVjb2RlIC9MZW5ndGggODAgPj4Kc3RyZWFtCmeRZAcPuUEAj9yXsxL1cO/aqJxF40US"
+        "pyhmf7o1CuvzyRB6ifozvNDbMRLDkP37Ip9p9FCCfuIvOJcFpCwcAWXvbfWcc/LhR6xRpXBpxPH8ZW5kc3RyZWFtCmVuZG9i"
+        "ago1IDAgb2JqCjw8IC9DRiA8PCAvU3RkQ0YgPDwgL0F1dGhFdmVudCAvRG9jT3BlbiAvQ0ZNIC9BRVNWMiAvTGVuZ3RoIDE2"
+        "ID4+ID4+IC9GaWx0ZXIgL1N0YW5kYXJkIC9MZW5ndGggMTI4IC9PIDw1NjZmYTg3M2VlMzNjNzk3Y2QzYjkwNGZkYWRmODE0"
+        "YWZhMzRkZjlhMzhmNmVkNDFiOTg0ZTJjNmRhMmFhNmY1PiAvT0UgPD4gL1AgLTEzMjQgL1IgNCAvU3RtRiAvU3RkQ0YgL1N0"
+        "ckYgL1N0ZENGIC9VIDxhYTJiMGE4ZWU2ZmExMGQyMDk1ODczYzVmNjg1N2QzOTAwMjE0NDY5OTBiOWU0MTE0MDcxYTRkOTEw"
+        "NDk4NGMxPiAvVUUgPD4gL1YgNCA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDE1IDAw"
+        "MDAwIG4gCjAwMDAwMDAwNjQgMDAwMDAgbiAKMDAwMDAwMDEyMyAwMDAwMCBuIAowMDAwMDAwMjEyIDAwMDAwIG4gCjAwMDAw"
+        "MDAzNjIgMDAwMDAgbiAKdHJhaWxlciA8PCAvUm9vdCAxIDAgUiAvU2l6ZSA2IC9JRCBbPDMxNDE1OTI2NTM1ODk3OTMyMzg0"
+        "NjI2NDMzODMyNzk1PjwzMTQxNTkyNjUzNTg5NzkzMjM4NDYyNjQzMzgzMjc5NT5dIC9FbmNyeXB0IDUgMCBSID4+CnN0YXJ0"
+        "eHJlZgo2NzgKJSVFT0YK");
+    const QByteArray expected = "0 0 1 rg 10 10 80 80 re f % PDF Fire encrypted test page";
+
+    PDFDocumentReader::Result result = PDFDocumentReader::Result::Failed;
+    const PDFDocument plainDocument = readPdf(encrypted, &result, true);
+    QCOMPARE(result, PDFDocumentReader::Result::OK);
+    QCOMPARE(decodeStream(plainDocument, 4), expected);
+
+    // 16 kB of HTML after %%EOF: startxref is found in the whole file
+    QByteArray html = "\r\n<!DOCTYPE html>\r\n<html><body>";
+    while (html.size() < 16384)
+    {
+        html += "<p>Some web page text after the end of the PDF file.</p>\r\n";
+    }
+    html += "</body></html>\r\n";
+    const PDFDocument junkDocument = readPdf(encrypted + html, &result, true);
+    QCOMPARE(result, PDFDocumentReader::Result::OK);
+    QCOMPARE(decodeStream(junkDocument, 4), expected);
+    QVERIFY(renderFirstPage(junkDocument).isEmpty());
+
+    // No startxref at all: the recovered objects are decrypted too
+    QByteArray damaged = encrypted + html;
+    damaged.replace("startxref", "startxreX");
+    const PDFDocument damagedDocument = readPdf(damaged, &result, true);
+    QCOMPARE(result, PDFDocumentReader::Result::OK);
+    QCOMPARE(decodeStream(damagedDocument, 4), expected);
+    QVERIFY(renderFirstPage(damagedDocument).isEmpty());
 }
 
 void HostileFilesTest::pageTreeDepth()

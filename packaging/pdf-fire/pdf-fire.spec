@@ -112,6 +112,8 @@ exit 0
 * Sun Dec 06 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.16-1
 - Fixed: some embedded fonts (for example PDFs printed from Chrome with variable fonts) showed white
   slivers and spikes inside the letters. Glyphs are now filled with the font's own (nonzero) rule.
+- Fixed: encrypted PDFs with extra data after the end of the file (FEMA certificates carry the web
+  page they were downloaded from) opened as a blank page.
 * Sat Oct 31 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.15-1
 - Right click on a page: rotate that page (saved) or the view, insert a blank page, a PDF or pictures
   after it, duplicate, extract or delete it, zoom, find, print and the document info - like Acrobat.
