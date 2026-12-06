@@ -45,6 +45,13 @@ ORT = {
     "win32": ("onnxruntime-win-x64-%s.zip" % ORT_VERSION,
               "0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd"),
 }
+# 2026-12-06: github.com/microsoft/onnxruntime (and its release downloads) answers 404.
+# On Windows the same 1.23.2 build (git commit a83fc4d5, as the Linux archive) comes from
+# Microsoft's official NuGet package, laid out like the release zip.
+ORT_NUGET = ("https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/%s/microsoft.ml.onnxruntime.%s.nupkg"
+             % (ORT_VERSION, ORT_VERSION),
+             "microsoft.ml.onnxruntime.%s.nupkg" % ORT_VERSION,
+             "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a")
 VOICES = ["af_heart", "af_bella", "af_nicole", "am_michael", "am_fenrir", "am_puck", "bf_emma"]
 LICENSES = {"LICENSE-kokoro.txt": "Kokoro-82M_LICENSE.txt",
             "LICENSE-misaki.txt": "misaki_LICENSE.txt",
@@ -80,6 +87,33 @@ def fetch(url, path, expected):
         os.remove(tmp)
         sys.exit("checksum mismatch for %s:\n  expected %s\n  got      %s" % (url, expected, actual))
     os.replace(tmp, path)
+
+
+def extract_ort_nuget(kokoro):
+    """ONNX Runtime for Windows from the NuGet package, as the release zip lays it out:
+    include/*.h, lib/onnxruntime.dll + .lib, lib/onnxruntime_providers_shared.dll + .lib,
+    LICENSE, ThirdPartyNotices.txt."""
+    url, name, digest = ORT_NUGET
+    package = os.path.join(kokoro, name)
+    fetch(url, package, digest)
+    folder = os.path.join(kokoro, "onnxruntime-win-x64-%s" % ORT_VERSION)
+    if os.path.isfile(os.path.join(folder, "lib", "onnxruntime.dll")):
+        print("ONNX Runtime:     ", folder)
+        return
+    os.makedirs(os.path.join(folder, "include"), exist_ok=True)
+    os.makedirs(os.path.join(folder, "lib"), exist_ok=True)
+    wanted = {"LICENSE": "LICENSE", "ThirdPartyNotices.txt": "ThirdPartyNotices.txt"}
+    for library in ("onnxruntime.dll", "onnxruntime.lib",
+                    "onnxruntime_providers_shared.dll", "onnxruntime_providers_shared.lib"):
+        wanted["runtimes/win-x64/native/" + library] = "lib/" + library
+    with zipfile.ZipFile(package) as archive:
+        for entry in archive.namelist():
+            if entry.startswith("build/native/include/") and entry.endswith(".h"):
+                wanted[entry] = "include/" + entry.rsplit("/", 1)[1]
+        for entry, target in wanted.items():
+            with archive.open(entry) as source, open(os.path.join(folder, target), "wb") as out:
+                shutil.copyfileobj(source, out)
+    print("ONNX Runtime:     ", folder)
 
 
 def npy_data(blob):
@@ -126,7 +160,11 @@ def main():
         shutil.copyfile(os.path.join(src, "3rdparty_licenses", source), os.path.join(voice, target))
 
     # ONNX Runtime for this system
-    platform = "win32" if sys.platform == "win32" else "linux"
+    if sys.platform == "win32":
+        extract_ort_nuget(kokoro)
+        print("voice data ready:", voice)
+        return
+    platform = "linux"
     archive_name, digest = ORT[platform]
     archive_path = os.path.join(kokoro, archive_name)
     fetch("https://github.com/microsoft/onnxruntime/releases/download/v%s/%s" % (ORT_VERSION, archive_name),
