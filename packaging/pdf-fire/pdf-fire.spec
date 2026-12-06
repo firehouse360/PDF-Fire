@@ -4,14 +4,14 @@
 # against Fedora's own Qt and libraries, stages `cmake --install` under /opt/pdf-fire, and then
 # runs rpmbuild on this spec in the same container with the stage passed in:
 #
-#   rpmbuild -bb pdf-fire.spec --define "pdffire_stage <dir>" --define "pdffire_version 0.1.15" \
+#   rpmbuild -bb pdf-fire.spec --define "pdffire_stage <dir>" --define "pdffire_version 0.1.16" \
 #            --define "pdffire_engine 1.6.0.0" --define "pdffire_private_libs <regex>"
 #
 # Everything private lives in /opt/pdf-fire (the programs carry RPATH $ORIGIN/../lib), the same
 # layout as the .deb from scripts/make-deb.sh, so nothing collides with a Fedora pdf4qt package.
 # The package is left UNSIGNED on purpose — signing is a separate step.
 
-%{!?pdffire_version: %global pdffire_version 0.1.15}
+%{!?pdffire_version: %global pdffire_version 0.1.16}
 %{!?pdffire_engine: %global pdffire_engine 1.6.0.0}
 %{!?pdffire_stage: %{error:pdffire_stage is not set - build with scripts/make-rpm.sh}}
 
@@ -109,6 +109,9 @@ exit 0
 %{_datadir}/icons/hicolor/*/apps/pdf-fire.*
 
 %changelog
+* Sun Dec 06 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.16-1
+- Fixed: some embedded fonts (for example PDFs printed from Chrome with variable fonts) showed white
+  slivers and spikes inside the letters. Glyphs are now filled with the font's own (nonzero) rule.
 * Sat Oct 31 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.15-1
 - Right click on a page: rotate that page (saved) or the view, insert a blank page, a PDF or pictures
   after it, duplicate, extract or delete it, zoom, find, print and the document info - like Acrobat.

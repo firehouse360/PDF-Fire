@@ -2079,6 +2079,10 @@ const PDFRealizedFontImpl::Glyph& PDFRealizedFontImpl::getGlyph(unsigned int gly
     checkFreeTypeError(FT_Load_Glyph(m_face, glyphIndex, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING));
     checkFreeTypeError(FT_Outline_Decompose(&m_face->glyph->outline, &glyphOutlineInterface, &glyph));
     glyph.glyph.closeSubpath();
+    // PDF Fire: TrueType/CFF/Type 1 glyphs are filled with the nonzero winding rule (FreeType's
+    // default). QPainterPath defaults to odd-even, which punches white holes wherever contours
+    // overlap - e.g. glyphs of instanced variable fonts that Chromium/Skia embeds.
+    glyph.glyph.setFillRule((m_face->glyph->outline.flags & FT_OUTLINE_EVEN_ODD_FILL) ? Qt::OddEvenFill : Qt::WindingFill);
     glyph.advance = !m_isVertical ? m_face->glyph->advance.x : m_face->glyph->advance.y;
     glyph.advance *= FONT_MULTIPLIER;
 
