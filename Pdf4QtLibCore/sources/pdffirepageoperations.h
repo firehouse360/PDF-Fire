@@ -34,6 +34,8 @@
 namespace pdf
 {
 
+class PDFDocumentBuilder;
+
 /// PDF Fire: operations with the pages of a document - inserting, deleting, rotating,
 /// moving pages, and inserting the pages of another document. Every operation leaves
 /// the source document untouched and produces a new one. The numbers of the objects
@@ -86,6 +88,14 @@ public:
     /// \param[out] result Resulting document
     /// \param title Title of the bookmark of the inserted document (empty - its title, or a default one)
     static PDFOperationResult insertDocument(const PDFDocument* document, const PDFDocument* insertedDocument, PDFInteger position, PDFDocument* result, QString title = QString());
+
+    /// Removes everything, what belongs only to the pages, which are not in \p keptPages, from
+    /// the document being built: the pages, their annotations and form fields (with the values
+    /// filled in) and their alternative texts. The unused objects, for example the contents of
+    /// the pages, are not removed - PDFOptimizer::RemoveUnusedObjects must be used after it.
+    /// \param builder Builder
+    /// \param keptPages Pages of the document
+    static void removeOtherPages(PDFDocumentBuilder& builder, const std::vector<PDFObjectReference>& keptPages);
 
 private:
     /// Sorts the indices, removes the duplicates, and checks them against the page count

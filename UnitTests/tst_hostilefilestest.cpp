@@ -35,6 +35,7 @@
 #include "pdfdocumentwriter.h"
 #include "pdfexception.h"
 #include "pdfform.h"
+#include "pdfimage.h"
 #include "pdffont.h"
 #include "pdffunction.h"
 #include "pdfmeshqualitysettings.h"
@@ -43,6 +44,7 @@
 #include "pdfrenderer.h"
 #include "pdfsecurityhandler.h"
 #include "pdfstreamfilters.h"
+#include "pdfstructuretree.h"
 
 #include <QtTest>
 #include <QBuffer>
@@ -87,6 +89,23 @@ private slots:
     void cidFontHugeWidthRange();
     void passwordProtectedSignAndIncrementalSave();
     void pkcs12HugeIterationCount();
+    void jpegColorTransform();
+    void jpegTruncated();
+    void jpegHugeSize();
+    void jpeg2000Damaged();
+    void jpeg2000HugeSize();
+    void imageMaskCycle();
+    void ccittHugeColumns();
+    void formWithMissingAnnotation();
+    void shadingInvalidFunctions();
+    void shadingFarAxis();
+    void restoreWithoutSave();
+    void treesOfCatalog();
+    void visibilityExpressionDepth();
+    void postScriptManyBlocks();
+    void nestedContentsMultiply();
+    void structureTreeDepth();
+    void damagedFileOpensLastRevision();
 
 private:
     /// Builds a PDF file from the bodies of objects 1..n (object 1 is the catalog)
@@ -98,7 +117,14 @@ private:
     static PDFDocument readPdf(const QByteArray& data, PDFDocumentReader::Result* result = nullptr, bool permissive = false);
 
     /// Renders the first page, returns the rendering errors
-    static QList<PDFRenderError> renderFirstPage(const PDFDocument& document);
+    static QList<PDFRenderError> renderFirstPage(const PDFDocument& document, QImage* renderedImage = nullptr);
+
+    /// Document with one page (100 x 100 points) covered by an image. The image is
+    /// object 5, further objects can follow it.
+    static PDFDocument makeImageDocument(const QByteArray& imageDictionary, const QByteArray& imageData, const QList<QByteArray>& nextObjects = { });
+
+    /// Picture of random colors, encoded by the given compression
+    static QByteArray encodeNoise(int size, PDFImage::ImageCompression compression);
 
     /// zlib (deflate) compression, fast level
     static QByteArray deflate(const QByteArray& data);
@@ -142,7 +168,7 @@ PDFDocument HostileFilesTest::readPdf(const QByteArray& data, PDFDocumentReader:
     return document;
 }
 
-QList<PDFRenderError> HostileFilesTest::renderFirstPage(const PDFDocument& document)
+QList<PDFRenderError> HostileFilesTest::renderFirstPage(const PDFDocument& document, QImage* renderedImage)
 {
     PDFFontCache fontCache(DEFAULT_FONT_CACHE_LIMIT, DEFAULT_REALIZED_FONT_CACHE_LIMIT);
     PDFOptionalContentActivity optionalContentActivity(&document, OCUsage::View, nullptr);
@@ -157,7 +183,39 @@ QList<PDFRenderError> HostileFilesTest::renderFirstPage(const PDFDocument& docum
     QPainter painter(&image);
     QList<PDFRenderError> errors = renderer.render(&painter, QRectF(0, 0, 100, 100), 0);
     painter.end();
+    if (renderedImage)
+    {
+        *renderedImage = image;
+    }
     return errors;
+}
+
+PDFDocument HostileFilesTest::makeImageDocument(const QByteArray& imageDictionary, const QByteArray& imageData, const QList<QByteArray>& nextObjects)
+{
+    return readPdf(makePdf(QList<QByteArray>{ "<< /Type /Catalog /Pages 2 0 R >>",
+                                              "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                              "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+                                              makeStream("", "q 100 0 0 100 0 0 cm /Im1 Do Q"),
+                                              makeStream("/Type /XObject /Subtype /Image " + imageDictionary, imageData) } + nextObjects));
+}
+
+QByteArray HostileFilesTest::encodeNoise(int size, PDFImage::ImageCompression compression)
+{
+    QRandomGenerator generator(1);
+    QImage image(size, size, QImage::Format_RGB32);
+    for (int y = 0; y < size; ++y)
+    {
+        for (int x = 0; x < size; ++x)
+        {
+            image.setPixel(x, y, generator.generate() | 0xFF000000);
+        }
+    }
+
+    PDFImage::ImageEncodeOptions options;
+    options.compression = compression;
+    options.colorMode = PDFImage::ImageColorMode::Color;
+    const PDFStream stream = PDFImage::createStreamFromImage(image, options);
+    return *stream.getContent();
 }
 
 QByteArray HostileFilesTest::deflate(const QByteArray& data)
@@ -796,6 +854,375 @@ void HostileFilesTest::pkcs12HugeIterationCount()
 
     // Garbage is not a PKCS#12 file - nothing to derive, nothing to refuse here
     QVERIFY(PDFCertificateManager::isPKCS12IterationCountAcceptable(QByteArray("not a certificate")));
+}
+
+void HostileFilesTest::jpegColorTransform()
+{
+    // JPEG written by Qt has the JFIF marker and no Adobe marker, as the pictures of the
+    // PDF files printed by Chrome. Chrome writes /ColorTransform 0 to the dictionary of the
+    // image - it has no meaning there, but the picture was shown with wrong colors.
+    QImage picture(64, 64, QImage::Format_RGB32);
+    picture.fill(QColor(200, 30, 40));
+    QByteArray jpeg;
+    QBuffer buffer(&jpeg);
+    QVERIFY(buffer.open(QIODevice::WriteOnly));
+    QVERIFY(picture.save(&buffer, "JPG", 95));
+    QVERIFY(jpeg.contains("JFIF"));
+    QVERIFY(!jpeg.contains("Adobe"));
+
+    const QByteArray dictionary = "/Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 ";
+    auto getColor = [&](const QByteArray& entries)
+    {
+        QImage rendered;
+        renderFirstPage(makeImageDocument(dictionary + entries, jpeg), &rendered);
+        return rendered.pixelColor(50, 50);
+    };
+    auto isPictureColor = [](const QColor& color)
+    {
+        return qAbs(color.red() - 200) < 8 && qAbs(color.green() - 30) < 8 && qAbs(color.blue() - 40) < 8;
+    };
+
+    QVERIFY(isPictureColor(getColor("/Filter /DCTDecode")));
+    QVERIFY(isPictureColor(getColor("/Filter /DCTDecode /ColorTransform 0")));
+    QVERIFY(isPictureColor(getColor("/Filter [/DCTDecode] /ColorTransform 0")));
+    QVERIFY(isPictureColor(getColor("/Filter /DCTDecode /DecodeParms << /ColorTransform 1 >>")));
+
+    // The parameter of the filter is obeyed
+    QVERIFY(!isPictureColor(getColor("/Filter /DCTDecode /DecodeParms << /ColorTransform 0 >>")));
+    QVERIFY(!isPictureColor(getColor("/Filter [/DCTDecode] /DecodeParms [<< /ColorTransform 0 >>]")));
+}
+
+void HostileFilesTest::jpegTruncated()
+{
+    // Rows of a truncated picture were written past the end of the buffer, endlessly
+    const QByteArray jpeg = encodeNoise(64, PDFImage::ImageCompression::JPEG);
+    const QByteArray dictionary = "/Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+
+    for (qsizetype size = 1; size < jpeg.size(); size += 41)
+    {
+        renderFirstPage(makeImageDocument(dictionary, jpeg.left(size)));
+    }
+
+    // The part, which was read, is displayed (the top of the page is not white)
+    QImage rendered;
+    renderFirstPage(makeImageDocument(dictionary, jpeg.left(jpeg.size() * 3 / 4)), &rendered);
+    int paintedPixels = 0;
+    for (int x = 0; x < rendered.width(); ++x)
+    {
+        paintedPixels += (rendered.pixel(x, 10) & 0xFFFFFF) != 0xFFFFFF ? 1 : 0;
+    }
+    QVERIFY(paintedPixels > 90);
+
+    // Damaged data
+    QRandomGenerator generator(2);
+    for (int i = 0; i < 300; ++i)
+    {
+        QByteArray damaged = jpeg;
+        for (int j = 0; j < 4; ++j)
+        {
+            damaged[generator.bounded(int(damaged.size()))] = char(generator.bounded(256));
+        }
+        renderFirstPage(makeImageDocument(dictionary, damaged));
+    }
+}
+
+void HostileFilesTest::jpegHugeSize()
+{
+    // 65500 x 65500 pixels of 3 bytes wrapped the 32-bit size of the buffer
+    QByteArray jpeg = encodeNoise(16, PDFImage::ImageCompression::JPEG);
+    const qsizetype frame = jpeg.indexOf("\xFF\xC0");
+    QVERIFY(frame > 0);
+    for (const qsizetype offset : { frame + 5, frame + 7 })
+    {
+        jpeg[offset] = char(65500 >> 8);
+        jpeg[offset + 1] = char(65500 & 0xFF);
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY(!renderFirstPage(makeImageDocument("/Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg)).isEmpty());
+    QVERIFY(timer.elapsed() < 10000);
+}
+
+void HostileFilesTest::jpeg2000Damaged()
+{
+    // The components of a picture, whose decoding failed, have no data
+    const QByteArray jpeg = encodeNoise(32, PDFImage::ImageCompression::JPEG2000);
+    const QByteArray dictionaries[] = { "/Width 32 /Height 32 /ColorSpace /DeviceRGB /Filter /JPXDecode",
+                                        "/Width 32 /Height 32 /Filter /JPXDecode",
+                                        "/Width 32 /Height 32 /SMaskInData 1 /Filter /JPXDecode" };
+
+    QImage rendered;
+    renderFirstPage(makeImageDocument(dictionaries[0], jpeg), &rendered);
+    QVERIFY(rendered.pixel(50, 50) != 0xFFFFFFFF);
+
+    for (qsizetype size = 1; size < jpeg.size(); size += 37)
+    {
+        renderFirstPage(makeImageDocument(dictionaries[0], jpeg.left(size)));
+    }
+
+    QRandomGenerator generator(3);
+    for (int i = 0; i < 600; ++i)
+    {
+        QByteArray damaged = jpeg;
+        // The main header is damaged in one half of the cases
+        const int range = i % 2 ? int(damaged.size()) : qMin(200, int(damaged.size()));
+        for (int j = 0; j < 1 + i % 3; ++j)
+        {
+            damaged[generator.bounded(range)] = char(generator.bounded(256));
+        }
+        renderFirstPage(makeImageDocument(dictionaries[i % 3], damaged));
+    }
+}
+
+void HostileFilesTest::jpeg2000HugeSize()
+{
+    // SIZ marker: Rsiz, Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz ...
+    QByteArray jpeg = encodeNoise(32, PDFImage::ImageCompression::JPEG2000);
+    const qsizetype marker = jpeg.indexOf("\xFF\x51");
+    QVERIFY(marker > 0);
+    for (const qsizetype offset : { marker + 6, marker + 10, marker + 22, marker + 26 })
+    {
+        jpeg.replace(offset, 4, QByteArray("\x00\x01\x00\x00", 4));
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY(!renderFirstPage(makeImageDocument("/Width 32 /Height 32 /ColorSpace /DeviceRGB /Filter /JPXDecode", jpeg)).isEmpty());
+    QVERIFY(timer.elapsed() < 10000);
+}
+
+void HostileFilesTest::imageMaskCycle()
+{
+    // A mask, which is masked by itself, exhausted the stack
+    const QByteArray dictionary = "/Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 ";
+    const QByteArray maskDictionary = "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true ";
+    QVERIFY(!renderFirstPage(makeImageDocument(dictionary + "/Mask 5 0 R", QByteArray(64, 'x'))).isEmpty());
+
+    // Mask of an image mask is ignored
+    renderFirstPage(makeImageDocument(dictionary + "/Mask 6 0 R", QByteArray(64, 'x'),
+                                      { makeStream(maskDictionary + "/Mask 7 0 R", QByteArray(8, 'x')),
+                                        makeStream(maskDictionary + "/Mask 6 0 R", QByteArray(8, 'x')) }));
+
+    // An ordinary mask still works
+    QVERIFY(renderFirstPage(makeImageDocument(dictionary + "/Mask 6 0 R", QByteArray(64, 'x'),
+                                              { makeStream(maskDictionary, QByteArray(8, 'x')) })).isEmpty());
+}
+
+void HostileFilesTest::ccittHugeColumns()
+{
+    // Each bit of the data is one row (the vertical mode V0) of 2 MB
+    QElapsedTimer timer;
+    timer.start();
+    for (const QByteArray& columns : { QByteArray("16777216"), QByteArray("2147483645") })
+    {
+        const QByteArray dictionary = "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns " + columns + " >>";
+        QVERIFY(!renderFirstPage(makeImageDocument(dictionary, QByteArray(4000, char(0xFF)))).isEmpty());
+    }
+    QVERIFY(timer.elapsed() < 120000); // slow under the sanitizers
+}
+
+void HostileFilesTest::formWithMissingAnnotation()
+{
+    // The page refers to an annotation, which is not in the document (or is not a dictionary)
+    const PDFDocument document = readPdf(makePdf({ "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+                                                   "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                                   "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [99 0 R 5 0 R 4 0 R] >>",
+                                                   "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 10 50 20] /P 3 0 R >>",
+                                                   "42" }));
+    const PDFForm form = PDFForm::parse(&document, document.getCatalog()->getFormObject());
+    QCOMPARE(form.getFormFields().size(), size_t(1));
+}
+
+void HostileFilesTest::shadingInvalidFunctions()
+{
+    // Missing functions (or less functions than colors) were read past the end of their list,
+    // mesh shading without a stream was read through a null pointer
+    const QByteArray function = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    const QByteArray mesh = "/ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /VerticesPerRow 2 /Decode [0 100 0 100 0 1] ";
+    const QByteArray data("\0\0\0\0\0\xFF\0\x80\0\0\xFF\xFF", 12);
+
+    QList<QByteArray> shadings = { "<< /ShadingType 1 /ColorSpace /DeviceRGB >>",
+                                   "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] >>",
+                                   "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function [] >>",
+                                   "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 0 50 50 30] >>" };
+    for (int type = 4; type <= 7; ++type)
+    {
+        const QByteArray dictionary = "/ShadingType " + QByteArray::number(type) + " " + mesh;
+        shadings << makeStream(dictionary + "/Function [" + function + " " + function + "]", data);
+        shadings << "<< " + dictionary + "/Function [" + function + " " + function + " " + function + "] >>";
+    }
+
+    for (const QByteArray& shading : shadings)
+    {
+        const PDFDocument document = readPdf(makePdf({ "<< /Type /Catalog /Pages 2 0 R >>",
+                                                       "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                                       "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>",
+                                                       makeStream("", "/S sh"),
+                                                       shading }));
+        QVERIFY2(!renderFirstPage(document).isEmpty(), shading.constData());
+    }
+}
+
+void HostileFilesTest::shadingFarAxis()
+{
+    // Number of the stops depended on the length of the axis - gigabytes of memory were used
+    for (const QByteArray& shading : { QByteArray("/ShadingType 2 /Coords [0 0 100000000 0]"), QByteArray("/ShadingType 3 /Coords [50 50 0 50 565535 30]") })
+    {
+        const PDFDocument document = readPdf(makePdf({ "<< /Type /Catalog /Pages 2 0 R >>",
+                                                       "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                                       "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>",
+                                                       makeStream("", "/S sh"),
+                                                       "<< " + shading + " /ColorSpace /DeviceRGB /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>" }));
+        QElapsedTimer timer;
+        timer.start();
+        renderFirstPage(document);
+        QVERIFY(timer.elapsed() < 30000);
+    }
+}
+
+void HostileFilesTest::restoreWithoutSave()
+{
+    // A form and a pattern with more Q than q: an exception was thrown out of a destructor,
+    // which ends the program. What follows the form is still drawn, in the state before it.
+    const PDFDocument document = readPdf(makePdf({ "<< /Type /Catalog /Pages 2 0 R >>",
+                                                   "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                                   "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /X 5 0 R >> /Pattern << /P 6 0 R >> >> /Contents 4 0 R >>",
+                                                   makeStream("", "1 0 0 rg /X Do 0 0 50 100 re f /Pattern cs /P scn 50 0 50 100 re f"),
+                                                   makeStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 1 0 rg q Q Q Q 0 0 1 rg"),
+                                                   makeStream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>", "Q Q 0 0 1 rg 0 0 100 100 re f") }));
+    QImage image;
+    QVERIFY(!renderFirstPage(document, &image).isEmpty());
+    QCOMPARE(QColor(image.pixel(25, 50)), QColor(Qt::red));
+    QCOMPARE(QColor(image.pixel(75, 50)), QColor(Qt::blue));
+}
+
+void HostileFilesTest::treesOfCatalog()
+{
+    // Trees read, when a document is opened: a node being its own kid and a very deep outline
+    // overflowed the stack
+    QList<QByteArray> objects{ "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 4 0 R >> /PageLabels 5 0 R /Outlines 6 0 R >>",
+                               "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+                               "<< /Names [(a) [3 0 R /Fit]] /Kids [4 0 R] >>",
+                               "<< /Nums [0 << /S /D >>] /Kids [5 0 R] >>",
+                               "<< /First 7 0 R >>" };
+    for (int i = 0; i < 20000; ++i)
+    {
+        objects << "<< /Title (a) /First " + QByteArray::number(objects.size() + 2) + " 0 R >>";
+    }
+    objects << "<< /Title (z) >>";
+
+    PDFDocumentReader::Result result = PDFDocumentReader::Result::Failed;
+    const PDFDocument document = readPdf(makePdf(objects), &result);
+    QCOMPARE(result, PDFDocumentReader::Result::OK);
+    QCOMPARE(document.getCatalog()->getNamedDestinations().size(), size_t(1));
+    QVERIFY(document.getCatalog()->getOutlineRootPtr());
+    QVERIFY(document.getCatalog()->getOutlineRootPtr()->getTotalCount() > 100);
+}
+
+void HostileFilesTest::visibilityExpressionDepth()
+{
+    QList<QByteArray> objects{ "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /ON [5 0 R] >> >> >>",
+                               "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Properties << /M 6 0 R >> >> /Contents 4 0 R >>",
+                               makeStream("", "/OC /M BDC 0 0 50 50 re f EMC"),
+                               "<< /Type /OCG /Name (x) >>",
+                               "<< /Type /OCMD /VE 7 0 R >>" };
+    for (int i = 0; i < 50000; ++i)
+    {
+        objects << "[/Not " + QByteArray::number(objects.size() + 2) + " 0 R]";
+    }
+    objects << "[/Not 5 0 R]";
+    renderFirstPage(readPdf(makePdf(objects)));
+}
+
+void HostileFilesTest::postScriptManyBlocks()
+{
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY_THROWS_EXCEPTION(PDFException, PDFPostScriptFunction::parseProgram(QByteArray(100000, '{') + QByteArray(100000, '}')));
+    QVERIFY_THROWS_EXCEPTION(PDFException, PDFPostScriptFunction::parseProgram("{" + QByteArray("{}").repeated(100000) + "}"));
+    QVERIFY(timer.elapsed() < 10000);
+}
+
+void HostileFilesTest::nestedContentsMultiply()
+{
+    // A pattern painting itself by four tiles, and forms drawing the next one ten times
+    const PDFDocument patternDocument = readPdf(makePdf({ "<< /Type /Catalog /Pages 2 0 R >>",
+                                                          "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                                          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>",
+                                                          makeStream("", "/Pattern cs /P1 scn 0 0 20 20 re f"),
+                                                          makeStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 5 /YStep 5 /Resources << /Pattern << /P1 5 0 R >> >>",
+                                                                     "/Pattern cs /P1 scn 0 0 10 10 re f") }));
+    QList<QByteArray> objects{ "<< /Type /Catalog /Pages 2 0 R >>",
+                               "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>",
+                               makeStream("", "/X Do") };
+    for (int i = 0; i < 20; ++i)
+    {
+        objects << makeStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X " + QByteArray::number(objects.size() + 2) + " 0 R >> >>", QByteArray("/X Do ").repeated(10));
+    }
+    objects << makeStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 1 re f");
+    const PDFDocument formDocument = readPdf(makePdf(objects));
+
+    for (const PDFDocument* document : { &patternDocument, &formDocument })
+    {
+        const QList<PDFRenderError> errors = renderFirstPage(*document);
+        QVERIFY(std::any_of(errors.cbegin(), errors.cend(), [](const PDFRenderError& error) { return error.message.contains("too many nested contents"); }));
+    }
+}
+
+void HostileFilesTest::structureTreeDepth()
+{
+    QList<QByteArray> objects{ "<< /Type /Catalog /Pages 2 0 R >>",
+                               "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+                               "<< /Type /StructTreeRoot /K 5 0 R /ParentTree << /Nums [0 [null 5 0 R]] >> >>" };
+    for (int i = 0; i < 50000; ++i)
+    {
+        // Each element is listed twice - 2^50000 elements without the check
+        const QByteArray next = QByteArray::number(objects.size() + 2) + " 0 R";
+        objects << "<< /S /P /K [" + next + " " + next + "] >>";
+    }
+    objects << "<< /S /P >>";
+
+    const PDFDocument document = readPdf(makePdf(objects));
+    const PDFStructureTree tree = PDFStructureTree::parse(&document.getStorage(), document.getStorage().getObjectByReference(PDFObjectReference(4, 0)));
+    QCOMPARE(tree.getChildCount(), size_t(1));
+
+    // The index in the parent tree is the MCID, null keeps its place
+    QCOMPARE(tree.getParent(0, 0), PDFObjectReference());
+    QCOMPARE(tree.getParent(0, 1), PDFObjectReference(5, 0));
+}
+
+void HostileFilesTest::damagedFileOpensLastRevision()
+{
+    // A file with saved changes and a damaged end: the version of an object was chosen by the
+    // order of the threads, so mostly the old one was opened
+    QByteArray pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+                     "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj\n";
+    constexpr int count = 200;
+    for (const QByteArray& revision : { QByteArray("OLD"), QByteArray("NEW") })
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            pdf += QByteArray::number(4 + i) + " 0 obj (" + revision + ") endobj\n";
+        }
+    }
+    pdf += "4 0 obj null endobj\n5 0 obj << /Broken endobj\ntrailer << /Root 1 0 R >>\nstartxref\n5\n%%EOF\n";
+
+    for (int run = 0; run < 20; ++run)
+    {
+        PDFDocumentReader::Result result = PDFDocumentReader::Result::Failed;
+        const PDFDocument document = readPdf(pdf, &result, true);
+        QCOMPARE(result, PDFDocumentReader::Result::OK);
+        QVERIFY(document.getStorage().getObjectByReference(PDFObjectReference(4, 0)).isNull());
+        for (int i = 1; i < count; ++i)
+        {
+            QCOMPARE(document.getStorage().getObjectByReference(PDFObjectReference(4 + i, 0)).getString(), QByteArray("NEW"));
+        }
+    }
 }
 
 QTEST_GUILESS_MAIN(HostileFilesTest)

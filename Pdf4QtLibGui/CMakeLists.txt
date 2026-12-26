@@ -55,6 +55,7 @@ add_library(Pdf4QtLibGui SHARED
     pdfeditormainwindow_ribbon.cpp
     pdffireribbon.cpp
     pdffireribbon.h
+    pdffirelinksafety.h
     pdffiretheme.cpp
     pdffiretheme.h
     pdffirecommentspanel.cpp

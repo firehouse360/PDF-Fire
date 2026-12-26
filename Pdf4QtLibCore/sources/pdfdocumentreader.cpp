@@ -183,7 +183,12 @@ PDFInteger PDFDocumentReader::findXrefTableOffset(const QByteArray& buffer)
         throw PDFException(tr("Start of object reference table not found."));
     }
 
-    Q_ASSERT(startXRefPosition + std::strlen(PDF_START_OF_XREF_MARK) < static_cast<size_t>(buffer.size()));
+    if (startXRefPosition + std::strlen(PDF_START_OF_XREF_MARK) >= static_cast<size_t>(buffer.size()))
+    {
+        // PDF Fire: the file is truncated just after the mark
+        throw PDFException(tr("Start of object reference table not found."));
+    }
+
     PDFLexicalAnalyzer analyzer(buffer.constData() + startXRefPosition + std::strlen(PDF_START_OF_XREF_MARK), buffer.constData() + buffer.size());
     const PDFLexicalAnalyzer::Token token = analyzer.fetch();
     if (token.type != PDFLexicalAnalyzer::TokenType::Integer)
@@ -245,6 +250,11 @@ PDFObject PDFDocumentReader::getObjectFromXrefTable(PDFXRefTable* xrefTable, PDF
             return getObject(context, entry.offset, reference);
         }
 
+        case PDFXRefTable::EntryType::InObjectStream:
+            // Object streams are processed separately, see functions processObjectStreams
+            // and processReferenceTableEntries.
+            return PDFObject();
+
         default:
         {
             Q_ASSERT(false);
@@ -293,19 +303,46 @@ PDFObject PDFDocumentReader::readDamagedTrailerDictionary() const
     return object;
 }
 
-PDFDocumentReader::Result PDFDocumentReader::processReferenceTableEntries(PDFXRefTable* xrefTable, const std::vector<PDFXRefTable::Entry>& occupiedEntries, PDFObjectStorage::PDFObjects& objects)
+PDFDocumentReader::Result PDFDocumentReader::processReferenceTableEntries(PDFXRefTable* xrefTable,
+                                                                          const std::vector<PDFXRefTable::Entry>& occupiedEntries,
+                                                                          PDFObjectStorage::PDFObjects& objects,
+                                                                          std::vector<PDFXRefTable::Entry>* postponedEntries)
 {
-    auto objectFetcher = [this, xrefTable](PDFParsingContext* context, PDFObjectReference reference) { return getObjectFromXrefTable(xrefTable, context, reference); };
-    auto processEntry = [this, &objectFetcher, &objects](const PDFXRefTable::Entry& entry)
+    auto processEntry = [this, xrefTable, postponedEntries, &objects](const PDFXRefTable::Entry& entry)
     {
         Q_ASSERT(entry.type == PDFXRefTable::EntryType::Occupied);
 
         if (m_result == Result::OK)
         {
+            bool isObjectFromObjectStreamMissing = false;
+            auto objectFetcher = [this, xrefTable, postponedEntries, &objects, &isObjectFromObjectStreamMissing](PDFParsingContext* context, PDFObjectReference reference)
+            {
+                if (xrefTable->getEntry(reference).type == PDFXRefTable::EntryType::InObjectStream)
+                {
+                    if (postponedEntries)
+                    {
+                        isObjectFromObjectStreamMissing = true;
+                        return PDFObject();
+                    }
+
+                    // Only objects of the occupied entries are being written now, so
+                    // objects from the object streams can be read without locking.
+                    Q_ASSERT(reference.objectNumber < static_cast<PDFInteger>(objects.size()));
+                    return objects[reference.objectNumber].object;
+                }
+
+                return getObjectFromXrefTable(xrefTable, context, reference);
+            };
+
             try
             {
                 PDFParsingContext context(objectFetcher);
                 PDFObject object = getObject(&context, entry.offset, entry.reference);
+
+                if (!postponedEntries && m_securityHandler && m_securityHandler->getMode() != EncryptionMode::None)
+                {
+                    object = m_securityHandler->decryptObject(object, entry.reference);
+                }
 
                 progressStep();
 
@@ -316,7 +353,11 @@ PDFDocumentReader::Result PDFDocumentReader::processReferenceTableEntries(PDFXRe
             {
                 QMutexLocker lock(&m_mutex);
 
-                if (m_permissive)
+                if (isObjectFromObjectStreamMissing)
+                {
+                    postponedEntries->push_back(entry);
+                }
+                else if (m_permissive)
                 {
                     m_warnings << exception.getMessage();
                 }
@@ -608,7 +649,8 @@ PDFDocument PDFDocumentReader::readFromBuffer(const QByteArray& buffer)
         std::vector<PDFXRefTable::Entry> occupiedEntries = xrefTable.getOccupiedEntries();
 
         // First, process regular objects
-        if (processReferenceTableEntries(&xrefTable, occupiedEntries, objects) != Result::OK)
+        std::vector<PDFXRefTable::Entry> postponedEntries;
+        if (processReferenceTableEntries(&xrefTable, occupiedEntries, objects, &postponedEntries) != Result::OK)
         {
             // Do not proceed further, if document loading failed
             return PDFDocument();
@@ -624,6 +666,12 @@ PDFDocument PDFDocumentReader::readFromBuffer(const QByteArray& buffer)
         // then document can't be restored (user can't be asked multiple times for password).
         shouldTryPermissiveReading = !m_securityHandler || m_securityHandler->getMode() == EncryptionMode::None;
         processObjectStreams(&xrefTable, objects);
+
+        // Finally, process streams, whose length is stored in an object stream
+        if (m_result == Result::OK && processReferenceTableEntries(&xrefTable, postponedEntries, objects, nullptr) != Result::OK)
+        {
+            return PDFDocument();
+        }
 
         PDFObjectStorage storage(std::move(objects), PDFObject(xrefTable.getTrailerDictionary()), qMove(m_securityHandler));
         return PDFDocument(std::move(storage), m_version, hash(buffer));
@@ -723,27 +771,37 @@ std::vector<std::pair<int, int>> PDFDocumentReader::findObjectByteOffsets(const 
 
 bool PDFDocumentReader::restoreObjects(std::map<PDFObjectReference, PDFObject>& restoredObjects, const std::vector<std::pair<int, int>>& offsets)
 {
-    QMutex restoredObjectsMutex;
-    std::atomic_bool succesfull = true;
-
-    auto getObject = [&restoredObjects, &restoredObjectsMutex](PDFParsingContext*, PDFObjectReference reference)
+    // PDF Fire (as upstream 2.0): the threads only read, each object into its own item, and the
+    // items are collected in the order of the file. Before, the first thread to finish won, so a
+    // damaged file with saved changes mostly opened in its old version, or in a mix of versions.
+    struct RestoredObject
     {
-        QMutexLocker lock(&restoredObjectsMutex);
-
-        auto it = restoredObjects.find(reference);
-        if (it != restoredObjects.cend())
-        {
-            return it->second;
-        }
-
-        return PDFObject();
+        std::pair<int, int> offset;
+        PDFObjectReference reference;
+        PDFObject object;
+        bool isRead = false;
     };
 
-    auto processOffsetEntry = [&, this](const std::pair<int, int>& offset)
+    std::vector<RestoredObject> items(offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i)
+    {
+        items[i].offset = offsets[i];
+    }
+
+    std::atomic_bool succesfull = true;
+
+    // The map is not changed, while the threads are running
+    auto getObject = [&restoredObjects](PDFParsingContext*, PDFObjectReference reference)
+    {
+        auto it = restoredObjects.find(reference);
+        return it != restoredObjects.cend() ? it->second : PDFObject();
+    };
+
+    auto processItem = [&, this](RestoredObject& item)
     {
         PDFParsingContext context(getObject);
-        const int startOffset = offset.first;
-        const int endOffset = offset.second;
+        const int startOffset = item.offset.first;
+        const int endOffset = item.offset.second;
 
         Q_ASSERT(startOffset >= 0 && startOffset < m_source.size());
         Q_ASSERT(endOffset >= 0 && endOffset <= m_source.size());
@@ -760,27 +818,45 @@ bool PDFDocumentReader::restoreObjects(std::map<PDFObjectReference, PDFObject>& 
             parser.fetchCommand(PDF_OBJECT_START_MARK);
             PDFObject object = parser.getObject();
 
-            if (objectNumberObject.isInt() && objectGenerationObject.isInt() && !object.isNull())
+            if (objectNumberObject.isInt() && objectGenerationObject.isInt())
             {
                 PDFObjectReference reference(objectNumberObject.getInteger(), objectGenerationObject.getInteger());
                 // PDF Fire: a huge object number would size the object table to gigabytes
                 if (reference.isValid() && reference.objectNumber <= PDFXRefTable::MAX_OBJECT_NUMBER)
                 {
-                    QMutexLocker lock(&restoredObjectsMutex);
-                    if (!restoredObjects.count(reference))
-                    {
-                        restoredObjects[reference] = qMove(object);
-                    }
+                    item.reference = reference;
+                    item.object = qMove(object);
+                    item.isRead = true;
                 }
             }
         }
         catch (const PDFException&)
         {
-            // Do nothing
+            // An object, which can't be read, does not replace its older version
             succesfull = false;
         }
     };
-    PDFExecutionPolicy::execute(PDFExecutionPolicy::Scope::Unknown, offsets.cbegin(), offsets.cend(), processOffsetEntry);
+    PDFExecutionPolicy::execute(PDFExecutionPolicy::Scope::Unknown, items.begin(), items.end(), processItem);
+
+    // The later version of an object replaces the older one, also when it is null (deleted)
+    restoredObjects.clear();
+    for (RestoredObject& item : items)
+    {
+        if (!item.isRead)
+        {
+            continue;
+        }
+
+        if (item.object.isNull())
+        {
+            restoredObjects.erase(item.reference);
+        }
+        else
+        {
+            restoredObjects[item.reference] = qMove(item.object);
+        }
+    }
+
     return succesfull;
 }
 

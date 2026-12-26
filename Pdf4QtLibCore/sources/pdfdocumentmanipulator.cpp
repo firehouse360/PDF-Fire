@@ -21,6 +21,7 @@
 // SOFTWARE.
 
 #include "pdfdocumentmanipulator.h"
+#include "pdffirepageoperations.h"
 #include "pdfdocumentbuilder.h"
 #include "pdfoptimizer.h"
 #include "pdfdbgheap.h"
@@ -109,6 +110,10 @@ PDFOperationResult PDFDocumentManipulator::assemble(const AssembledPages& pages)
             documentBuilder.removeThreads();
             documentBuilder.removeDocumentActions();
             documentBuilder.removeStructureTree();
+
+            // PDF Fire: the pages, which are not used, stayed in the file with their whole
+            // content, when a link, a bookmark or a form field referred to them
+            PDFPageOperations::removeOtherPages(documentBuilder, adjustedPages);
         }
 
         // Jakub Melka: we also create document parts for each document part (if we aren't

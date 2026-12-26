@@ -243,6 +243,24 @@ PDFPatternPtr PDFPattern::createShadingPattern(const PDFDictionary* colorSpaceDi
     }
 
     const ShadingType shadingType = static_cast<ShadingType>(loader.readIntegerFromDictionary(shadingDictionary, "ShadingType", static_cast<PDFInteger>(ShadingType::Invalid)));
+
+    // PDF Fire: the functions and the data are used without further checks, when the shading
+    // is painted. The mesh shadings (types 4-7) have the function optional, but need the data.
+    const bool isMeshShading = shadingType == ShadingType::FreeFormGouradTriangle || shadingType == ShadingType::LatticeFormGouradTriangle ||
+                               shadingType == ShadingType::CoonsPatchMesh || shadingType == ShadingType::TensorProductPatchMesh;
+    if (functions.empty() && !isMeshShading)
+    {
+        throw PDFException(PDFTranslationContext::tr("Invalid shading - color function is missing."));
+    }
+    if (functions.size() > 1 && functions.size() != colorSpace->getColorComponentCount())
+    {
+        throw PDFException(PDFTranslationContext::tr("Invalid shading pattern color functions. Expected %1 functions, but %2 provided.").arg(int(colorSpace->getColorComponentCount())).arg(int(functions.size())));
+    }
+    if (isMeshShading && !stream)
+    {
+        throw PDFException(PDFTranslationContext::tr("Invalid shading - data are missing."));
+    }
+
     switch (shadingType)
     {
         case ShadingType::Function:
@@ -924,6 +942,15 @@ PDFShadingSampler* PDFFunctionShading::createSampler(QTransform userSpaceToDevic
     return new PDFFunctionShadingSampler(this, userSpaceToDeviceSpaceMatrix);
 }
 
+/// PDF Fire: step of the stops along the axis of a shading. The number of the stops is
+/// limited (an ordinary shading has hundreds of them) - an axis ending far away from
+/// the page exhausted the memory.
+static PDFReal getMeshStep(PDFReal start, PDFReal end, PDFReal resolution)
+{
+    constexpr PDFReal MAX_STOPS = 5000.0;
+    return qMax(resolution, (end - start) / MAX_STOPS);
+}
+
 PDFMesh PDFAxialShading::createMesh(const PDFMeshQualitySettings& settings,
                                     const PDFCMS* cms,
                                     RenderingIntent intent,
@@ -971,9 +998,9 @@ PDFMesh PDFAxialShading::createMesh(const PDFMeshQualitySettings& settings,
 
     // Create coordinate array filled with stops, where we will determine the color
     std::vector<PDFReal> xCoords;
-    xCoords.reserve((xr - xl) / settings.minimalMeshResolution + 3);
+    const PDFReal xStep = getMeshStep(p1m.x(), p2m.x(), settings.minimalMeshResolution);
     xCoords.push_back(xl);
-    for (PDFReal x = p1m.x(); x <= p2m.x(); x += settings.minimalMeshResolution)
+    for (PDFReal x = p1m.x(); x <= p2m.x(); x += xStep)
     {
         if (!qFuzzyCompare(xCoords.back(), x))
         {
@@ -1428,8 +1455,12 @@ void PDFMesh::convertColors(const PDFColorConvertor& colorConvertor)
 
 void PDFMeshQualitySettings::initResolution()
 {
-    Q_ASSERT(deviceSpaceMeshingArea.isValid());
+    // PDF Fire: a damaged page can have an empty area, the resolution must stay positive
     PDFReal size = qMax(deviceSpaceMeshingArea.width(), deviceSpaceMeshingArea.height());
+    if (!(size > 0.0))
+    {
+        size = 1.0;
+    }
     minimalMeshResolution = size * minimalMeshResolutionRatio;
     preferredMeshResolution = size * qMax(preferredMeshResolutionRatio, minimalMeshResolutionRatio);
 }
@@ -1545,9 +1576,9 @@ PDFMesh PDFRadialShading::createMesh(const PDFMeshQualitySettings& settings,
 
     // Create coordinate array filled with stops, where we will determine the color
     std::vector<PDFReal> xCoords;
-    xCoords.reserve((xr - xl) / settings.minimalMeshResolution + 3);
+    const PDFReal xStep = getMeshStep(p1m.x(), p2m.x(), settings.minimalMeshResolution);
     xCoords.push_back(xl);
-    for (PDFReal x = p1m.x(); x <= p2m.x(); x += settings.minimalMeshResolution)
+    for (PDFReal x = p1m.x(); x <= p2m.x(); x += xStep)
     {
         if (!qFuzzyCompare(xCoords.back(), x))
         {

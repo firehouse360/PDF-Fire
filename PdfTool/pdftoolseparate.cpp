@@ -24,6 +24,7 @@
 #include "pdfdocumentbuilder.h"
 #include "pdfexception.h"
 #include "pdfoptimizer.h"
+#include "pdffirepageoperations.h"
 #include "pdfdocumentwriter.h"
 
 #include <QFileInfo>
@@ -103,6 +104,9 @@ int PDFToolSeparate::execute(const PDFToolOptions& options)
             documentBuilder.removeThreads();
             documentBuilder.removeDocumentActions();
             documentBuilder.removeStructureTree();
+
+            // PDF Fire: the other pages stayed in the file, when a link referred to them
+            pdf::PDFPageOperations::removeOtherPages(documentBuilder, singlePageRef);
 
             pdf::PDFDocument singlePageDocument = documentBuilder.build();
 

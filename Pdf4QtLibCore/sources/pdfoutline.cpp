@@ -53,7 +53,7 @@ QSharedPointer<PDFOutlineItem> PDFOutlineItem::parse(const PDFObjectStorage* sto
         {
             QSharedPointer<PDFOutlineItem> result(new PDFOutlineItem());
             std::set<PDFObjectReference> visitedOutlineItems;
-            parseImpl(storage, result.get(), first.getReference(), visitedOutlineItems);
+            parseImpl(storage, result.get(), first.getReference(), visitedOutlineItems, 0);
             return result;
         }
     }
@@ -64,8 +64,16 @@ QSharedPointer<PDFOutlineItem> PDFOutlineItem::parse(const PDFObjectStorage* sto
 void PDFOutlineItem::parseImpl(const PDFObjectStorage* storage,
                                PDFOutlineItem* parent,
                                PDFObjectReference currentItem,
-                               std::set<PDFObjectReference>& visitedOutlineItems)
+                               std::set<PDFObjectReference>& visitedOutlineItems,
+                               int depth)
 {
+    // PDF Fire: a very deep outline overflowed the stack, when the document was opened
+    constexpr int MAXIMAL_OUTLINE_DEPTH = 256;
+    if (depth > MAXIMAL_OUTLINE_DEPTH)
+    {
+        return;
+    }
+
     auto checkCyclicDependence = [&visitedOutlineItems](PDFObjectReference reference)
     {
         if (visitedOutlineItems.count(reference))
@@ -116,8 +124,9 @@ void PDFOutlineItem::parseImpl(const PDFObjectStorage* storage,
         const PDFObject& firstItem = dictionary->get("First");
         if (firstItem.isReference())
         {
-            std::set<PDFObjectReference> currentVisitedOutlineItems = visitedOutlineItems;
-            parseImpl(storage, currentOutlineItem.get(), firstItem.getReference(), currentVisitedOutlineItems);
+            // PDF Fire: one set for the whole outline (each item has one place in it) - a copy
+            // for each item took gigabytes, and shared items multiplied on each level
+            parseImpl(storage, currentOutlineItem.get(), firstItem.getReference(), visitedOutlineItems, depth + 1);
         }
 
         // Add new child to the parent

@@ -25,6 +25,7 @@
 
 #include "pdfdocument.h"
 
+#include <set>
 #include <map>
 #include <functional>
 
@@ -49,13 +50,23 @@ public:
     static MappedObjects parse(const PDFObjectStorage* storage, const PDFObject& root, const LoadMethod& loadMethod)
     {
         MappedObjects result;
-        parseImpl(result, storage, root, loadMethod);
+        std::set<PDFObjectReference> visitedNodes;
+        parseImpl(result, storage, root, loadMethod, visitedNodes, 0);
         return result;
     }
 
 private:
-    static void parseImpl(MappedObjects& objects, const PDFObjectStorage* storage, const PDFObject& root, const LoadMethod& loadMethod)
+    /// PDF Fire: a node, which is its own kid, or a very deep tree overflowed the stack, when
+    /// the document was opened. Each node is read once, down to MAXIMAL_TREE_DEPTH.
+    static constexpr int MAXIMAL_TREE_DEPTH = 256;
+
+    static void parseImpl(MappedObjects& objects, const PDFObjectStorage* storage, const PDFObject& root, const LoadMethod& loadMethod, std::set<PDFObjectReference>& visitedNodes, int depth)
     {
+        if (depth > MAXIMAL_TREE_DEPTH || (root.isReference() && !visitedNodes.insert(root.getReference()).second))
+        {
+            return;
+        }
+
         if (const PDFDictionary* dictionary = storage->getDictionaryFromObject(root))
         {
             // Jakub Melka: First, load the objects into the map
@@ -87,7 +98,7 @@ private:
                 const size_t count = kidsArray->getCount();
                 for (size_t i = 0; i < count; ++i)
                 {
-                    parseImpl(objects, storage, kidsArray->getItem(i), loadMethod);
+                    parseImpl(objects, storage, kidsArray->getItem(i), loadMethod, visitedNodes, depth + 1);
                 }
             }
         }

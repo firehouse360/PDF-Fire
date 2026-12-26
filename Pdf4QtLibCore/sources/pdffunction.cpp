@@ -1762,6 +1762,10 @@ PDFPostScriptFunction::Program PDFPostScriptFunction::parseProgram(const QByteAr
     PDFLexicalAnalyzer parser(adjustedArray.constBegin(), adjustedArray.constEnd());
     parser.setTokenizingPostScriptFunction();
 
+    // PDF Fire: each block moves the rest of the program, so many blocks took hours
+    constexpr size_t MAXIMAL_BLOCK_COUNT = 4096;
+    size_t blockCount = 0;
+
     std::stack<InstructionPointer> blockCallStack;
     while (true)
     {
@@ -1798,6 +1802,10 @@ PDFPostScriptFunction::Program PDFPostScriptFunction::parseProgram(const QByteAr
                 if (command == "{")
                 {
                     // Opening bracket - means start of block
+                    if (++blockCount > MAXIMAL_BLOCK_COUNT)
+                    {
+                        throw PDFException(PDFTranslationContext::tr("Invalid program (PostScript function)."));
+                    }
                     blockCallStack.push(result.size());
                     result.emplace_back(Code::Call, INVALID_INSTRUCTION_POINTER);
                     result.back().operand = OperandObject::createInstructionPointer(result.size());

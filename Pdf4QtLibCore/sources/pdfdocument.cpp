@@ -157,6 +157,12 @@ PDFObjectReference PDFObjectStorage::addObject(PDFObject object)
 
 void PDFObjectStorage::setObject(PDFObjectReference reference, PDFObject object)
 {
+    // PDF Fire: a reference read from a damaged file can point outside of the storage
+    if (reference.objectNumber < 0 || size_t(reference.objectNumber) >= m_objects.size())
+    {
+        return;
+    }
+
     m_objects[reference.objectNumber] = Entry(reference.generation, qMove(object));
 }
 

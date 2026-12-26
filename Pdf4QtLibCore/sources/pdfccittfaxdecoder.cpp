@@ -42,7 +42,11 @@ PDFImageData PDFCCITTFaxDecoder::decode()
     // A row of no columns consumes no data - the decoding of such a row would never end,
     // when the data do not end. The lines below hold two more entries than the number of
     // the columns, so the number must also fit into an int with them.
-    if (m_parameters.columns < 1 || m_parameters.columns > std::numeric_limits<int>::max() - 2)
+    // PDF Fire: a row can be coded by a single bit, so the size of the image is limited too -
+    // a few kilobytes of data exhausted the memory.
+    constexpr PDFInteger MAX_COLUMNS = PDFInteger(1) << 24;
+    constexpr PDFInteger MAX_PIXELS = PDFInteger(1) << 30;
+    if (m_parameters.columns < 1 || m_parameters.columns > MAX_COLUMNS)
     {
         throw PDFException(PDFTranslationContext::tr("Invalid number of columns (%1) of the CCITT image.").arg(m_parameters.columns));
     }
@@ -198,6 +202,11 @@ PDFImageData PDFCCITTFaxDecoder::decode()
                 addPixels(codingLine, a0_index, codingLine[a0_index] + sequenceLength, isCurrentPixelBlack, false);
                 isCurrentPixelBlack = !isCurrentPixelBlack;
             }
+        }
+
+        if (PDFInteger(row + 1) * PDFInteger(m_parameters.columns) > MAX_PIXELS)
+        {
+            throw PDFException(PDFTranslationContext::tr("CCITT image is too large (%1 columns, more than %2 rows).").arg(m_parameters.columns).arg(row));
         }
 
         // Write the line to the output buffer

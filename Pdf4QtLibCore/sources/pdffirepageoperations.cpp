@@ -26,7 +26,9 @@
 #include "pdfexception.h"
 #include "pdfoutline.h"
 
+#include <functional>
 #include <optional>
+#include <set>
 
 #include "pdfdbgheap.h"
 
@@ -110,6 +112,199 @@ PDFOperationResult PDFPageOperations::insertBlankPage(const PDFDocument* documen
     return true;
 }
 
+void PDFPageOperations::removeOtherPages(PDFDocumentBuilder& builder, const std::vector<PDFObjectReference>& keptPages)
+{
+    const PDFObjectStorage* storage = builder.getStorage();
+    const std::set<PDFObjectReference> keptPageSet(keptPages.cbegin(), keptPages.cend());
+
+    auto addAnnotations = [storage](PDFObjectReference page, std::set<PDFObjectReference>& annotations)
+    {
+        if (const PDFDictionary* dictionary = storage->getDictionaryFromObject(storage->getObjectByReference(page)))
+        {
+            const std::vector<PDFObjectReference> references = PDFDocumentDataLoaderDecorator(storage).readReferenceArrayFromDictionary(dictionary, "Annots");
+            annotations.insert(references.cbegin(), references.cend());
+        }
+    };
+
+    // Find the other pages
+    std::set<PDFObjectReference> removedPages;
+    const PDFObjectStorage::PDFObjects& objects = storage->getObjects();
+    for (size_t i = 0; i < objects.size(); ++i)
+    {
+        const PDFObject& object = objects[i].object;
+        if (!object.isDictionary())
+        {
+            continue;
+        }
+
+        const PDFObjectReference reference(PDFInteger(i), objects[i].generation);
+        const PDFObject& type = storage->getObject(object.getDictionary()->get("Type"));
+        if (type.isName() && type.getString() == "Page" && !keptPageSet.count(reference))
+        {
+            removedPages.insert(reference);
+        }
+    }
+
+    if (removedPages.empty())
+    {
+        return;
+    }
+
+    // Alternative texts of the structure elements repeat the text of the page
+    std::vector<std::pair<PDFObjectReference, PDFObject>> changedObjects;
+    for (size_t i = 0; i < objects.size(); ++i)
+    {
+        const PDFObject& object = objects[i].object;
+        if (!object.isDictionary())
+        {
+            continue;
+        }
+
+        const PDFDictionary* dictionary = object.getDictionary();
+        const PDFObject& page = dictionary->get("Pg");
+        if (page.isReference() && dictionary->hasKey("S") && removedPages.count(page.getReference()))
+        {
+            PDFDictionaryBuilder element(*dictionary);
+            for (const char* key : { "Alt", "ActualText", "E", "T" })
+            {
+                element.removeEntry(key);
+            }
+            changedObjects.emplace_back(PDFObjectReference(PDFInteger(i), objects[i].generation), PDFObject::createDictionary(qMove(element)));
+        }
+    }
+
+    // The annotations, which are only on the removed pages
+    std::set<PDFObjectReference> keptAnnotations;
+    std::set<PDFObjectReference> removedObjects;
+    for (const PDFObjectReference& page : keptPages)
+    {
+        addAnnotations(page, keptAnnotations);
+    }
+    for (const PDFObjectReference& page : removedPages)
+    {
+        addAnnotations(page, removedObjects);
+    }
+    for (const PDFObjectReference& annotation : keptAnnotations)
+    {
+        removedObjects.erase(annotation);
+    }
+
+    for (auto& [reference, object] : changedObjects)
+    {
+        builder.setObject(reference, qMove(object));
+    }
+    for (const PDFObjectReference& page : removedPages)
+    {
+        builder.setObject(page, PDFObject());
+    }
+
+    // The fields of the form are found from the form too, not only from the pages
+    // (these are copies, because the objects are replaced below)
+    const PDFObject catalogObject = builder.getObjectByReference(builder.getCatalogReference());
+    const PDFDictionary* catalog = catalogObject.isDictionary() ? catalogObject.getDictionary() : nullptr;
+    const PDFObject formObject = catalog ? catalog->get("AcroForm") : PDFObject();
+    const PDFObject dereferencedFormObject = builder.getObject(formObject);
+    if (dereferencedFormObject.isDictionary())
+    {
+        const PDFDictionary* form = dereferencedFormObject.getDictionary();
+        bool isFormChanged = false;
+
+        // Removes the removed fields from an array of fields. A field, which has lost all its
+        // kids, is removed too (the value filled in is stored in it).
+        constexpr int MAXIMAL_FIELD_DEPTH = 128;
+        std::set<PDFObjectReference> visitedFields;
+        std::function<PDFObject(const PDFObject&, int)> filterFields = [&](const PDFObject& fields, int depth) -> PDFObject
+        {
+            const PDFObject& array = builder.getObject(fields);
+            PDFArrayBuilder filteredFields;
+            if (!array.isArray())
+            {
+                return PDFObject::createArray(qMove(filteredFields));
+            }
+
+            const PDFObject arrayObject = array;
+            for (const PDFObject& field : *arrayObject.getArray())
+            {
+                if (field.isReference())
+                {
+                    const PDFObjectReference reference = field.getReference();
+                    if (removedObjects.count(reference))
+                    {
+                        isFormChanged = true;
+                        continue;
+                    }
+
+                    const PDFObject fieldObject = builder.getObjectByReference(reference);
+                    if (depth < MAXIMAL_FIELD_DEPTH && fieldObject.isDictionary() && visitedFields.insert(reference).second)
+                    {
+                        const PDFObject& kids = builder.getObject(fieldObject.getDictionary()->get("Kids"));
+                        const size_t kidCount = kids.isArray() ? kids.getArray()->getCount() : 0;
+                        if (kidCount > 0)
+                        {
+                            PDFObject filteredKids = filterFields(kids, depth + 1);
+                            if (filteredKids.getArray()->isEmpty())
+                            {
+                                removedObjects.insert(reference);
+                                continue;
+                            }
+
+                            if (filteredKids.getArray()->getCount() != kidCount)
+                            {
+                                PDFDictionaryBuilder changedField(*fieldObject.getDictionary());
+                                changedField.setEntry(PDFInplaceOrMemoryString("Kids"), qMove(filteredKids));
+                                builder.setObject(reference, PDFObject::createDictionary(qMove(changedField)));
+                            }
+                        }
+                    }
+                }
+                filteredFields.appendItem(field);
+            }
+            return PDFObject::createArray(qMove(filteredFields));
+        };
+
+        PDFObject fields = filterFields(form->get("Fields"), 0);
+        if (isFormChanged)
+        {
+            PDFDictionaryBuilder changedForm(*form);
+            changedForm.setEntry(PDFInplaceOrMemoryString("Fields"), qMove(fields));
+
+            // The calculation order lists the fields too, and XFA repeats the whole form with
+            // the values of all its fields
+            const PDFObject& calculationOrder = builder.getObject(changedForm.get("CO"));
+            if (calculationOrder.isArray())
+            {
+                PDFArrayBuilder filteredOrder;
+                for (const PDFObject& field : *calculationOrder.getArray())
+                {
+                    if (!field.isReference() || !removedObjects.count(field.getReference()))
+                    {
+                        filteredOrder.appendItem(field);
+                    }
+                }
+                changedForm.setEntry(PDFInplaceOrMemoryString("CO"), PDFObject::createArray(qMove(filteredOrder)));
+            }
+            changedForm.removeEntry("XFA");
+
+            PDFObject changedFormObject = PDFObject::createDictionary(qMove(changedForm));
+            if (formObject.isReference())
+            {
+                builder.setObject(formObject.getReference(), qMove(changedFormObject));
+            }
+            else
+            {
+                PDFDictionaryBuilder changedCatalog(*catalog);
+                changedCatalog.setEntry(PDFInplaceOrMemoryString("AcroForm"), qMove(changedFormObject));
+                builder.setObject(builder.getCatalogReference(), PDFObject::createDictionary(qMove(changedCatalog)));
+            }
+        }
+    }
+
+    for (const PDFObjectReference& reference : removedObjects)
+    {
+        builder.setObject(reference, PDFObject());
+    }
+}
+
 PDFOperationResult PDFPageOperations::deletePages(const PDFDocument* document, std::vector<PDFInteger> pages, PDFDocument* result)
 {
     Q_ASSERT(document);
@@ -131,11 +326,9 @@ PDFOperationResult PDFPageOperations::deletePages(const PDFDocument* document, s
         builder.flattenPageTree();
 
         std::vector<PDFObjectReference> pageReferences = builder.getPages();
-        std::vector<PDFObjectReference> deletedPageReferences;
 
         for (auto it = pages.crbegin(); it != pages.crend(); ++it)
         {
-            deletedPageReferences.push_back(pageReferences[*it]);
             pageReferences.erase(std::next(pageReferences.begin(), *it));
         }
         builder.setPages(pageReferences);
@@ -146,10 +339,7 @@ PDFOperationResult PDFPageOperations::deletePages(const PDFDocument* document, s
         // content. The object of the page is therefore replaced by a null object, the
         // references to it then refer to nothing, and its content (which is not shared
         // with another page) becomes unused and is removed.
-        for (const PDFObjectReference& deletedPageReference : deletedPageReferences)
-        {
-            builder.setObject(deletedPageReference, PDFObject());
-        }
+        removeOtherPages(builder, pageReferences);
 
         const PDFDocument documentWithoutPages = builder.build();
 

@@ -32,6 +32,8 @@
 #include "pdffirenaturalspeech.h"
 
 #include <QApplication>
+#include <QDate>
+#include <QLocale>
 #include <QCommandLineParser>
 #include <QDateTime>
 #include <QDir>
@@ -102,6 +104,13 @@ int main(int argc, char *argv[])
 
     QApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, true);
     QApplication application(argc, argv);
+
+    // PDF Fire (upstream 2.0): Qt on Windows fills its cache of the system locale at the first
+    // use without a lock - two threads formatting their first number corrupted the memory
+    const QString firstNumber = QLocale::system().toString(1234567);
+    const QString firstDate = QLocale::system().toString(QDate(2000, 1, 2), QLocale::ShortFormat);
+    Q_UNUSED(firstNumber);
+    Q_UNUSED(firstDate);
 
     // PDF Fire: the application identity. The settings and the certificate directories are
     // derived from the organization and application name. The desktop file name is the

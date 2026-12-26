@@ -877,6 +877,8 @@ private:
 
     private:
         PDFPageContentProcessor* m_processor;
+        size_t m_stackDepth = 0;
+        size_t m_previousStackFloor = 0;
 
         // Stored resources
         const PDFDictionary* m_colorSpaceDictionary;
@@ -895,15 +897,17 @@ private:
         inline explicit PDFPageContentProcessorGraphicStateSaveRestoreGuard(PDFPageContentProcessor* processor) :
             m_processor(processor)
         {
-            m_processor->operatorSaveGraphicState();
+            m_stackDepth = m_processor->beginGuardedGraphicState(&m_previousStackFloor);
         }
         inline ~PDFPageContentProcessorGraphicStateSaveRestoreGuard()
         {
-            m_processor->operatorRestoreGraphicState();
+            m_processor->endGuardedGraphicState(m_stackDepth, m_previousStackFloor);
         }
 
     private:
         PDFPageContentProcessor* m_processor;
+        size_t m_stackDepth = 0;
+        size_t m_previousStackFloor = 0;
     };
 
     /// Wrapper for PDF Name
@@ -973,6 +977,17 @@ private:
     void operatorSetGraphicState(PDFOperandName dictionaryName);   ///< gs, sets the whole graphic state (stored in resource dictionary)
 
     // Special graphic state:       q, Q, cm
+    /// PDF Fire: saves the graphic state for a guard. Returns the depth of the stack, to which
+    /// endGuardedGraphicState returns, whatever the content between has done. (Upstream 2.0:
+    /// a form with more Q than q threw an exception out of a destructor - the program ended.)
+    size_t beginGuardedGraphicState(size_t* previousStackFloor);
+    void endGuardedGraphicState(size_t stackDepth, size_t previousStackFloor) noexcept;
+
+    /// PDF Fire: contents, which draw each other several times, multiply on each level (2^32
+    /// forms from a tiny file). Returns false, when the page has drawn too many of them.
+    /// \param weight How expensive the content is (a tile of a pattern is more expensive than a form)
+    bool isNestedContentAllowed(int weight = 1);
+
     void operatorSaveGraphicState();                   ///< q, saves the graphic state
     void operatorRestoreGraphicState();                ///< Q, restores the graphic state
     void operatorAdjustCurrentTransformationMatrix(PDFReal a, PDFReal b, PDFReal c, PDFReal d, PDFReal e, PDFReal f);  ///< cm, modify the current transformation matrix by matrix multiplication
@@ -1117,6 +1132,10 @@ private:
     /// Stack with saved graphic states
     std::stack<PDFPageContentProcessorState> m_stack;
 
+    /// PDF Fire: states below this depth were saved outside of the content being processed
+    /// (form, glyph, pattern), its operator Q must not restore them
+    size_t m_stackFloor = 0;
+
     /// Stack with transparency groups
     std::stack<PDFTransparencyGroup> m_transparencyGroupStack;
 
@@ -1167,6 +1186,7 @@ private:
 
     /// Active structural parent key
     PDFInteger m_structuralParentKey;
+    int m_deepContentCount = 0; ///< PDF Fire: number of the deeply nested content streams processed, see isNestedContentAllowed
     int m_formNestingLevel = 0; ///< PDF Fire: depth of the nested content streams - forms, Type 3 glyphs and tiling patterns (each can draw itself)
 };
 

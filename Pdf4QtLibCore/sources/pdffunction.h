@@ -107,12 +107,13 @@ protected:
     /// Clamps input value to the domain range.
     /// \param index Index of the input variable, in range [0, m - 1]
     /// \param value Value to be clamped
-    inline PDFReal clampInput(size_t index, PDFReal value) const { return qBound<PDFReal>(m_domain[2 * index], value, m_domain[2 * index + 1]); }
+    /// PDF Fire: qBound asserts, that the range is not reversed, which a damaged document can have
+    inline PDFReal clampInput(size_t index, PDFReal value) const { return qMax<PDFReal>(m_domain[2 * index], qMin<PDFReal>(m_domain[2 * index + 1], value)); }
 
     /// Clamps output value to the domain range.
     /// \param index Index of the output variable, in range [0, n - 1]
     /// \param value Value to be clamped
-    inline PDFReal clampOutput(size_t index, PDFReal value) const { return qBound<PDFReal>(m_range[2 * index], value, m_range[2 * index + 1]); }
+    inline PDFReal clampOutput(size_t index, PDFReal value) const { return qMax<PDFReal>(m_range[2 * index], qMin<PDFReal>(m_range[2 * index + 1], value)); }
 
     /// Performs linear interpolation between c0 and c1 using x (in range [0.0, 1.0]). If x is not of this range,
     /// then the function succeeds, and returns value outside of interval [c0, c1].

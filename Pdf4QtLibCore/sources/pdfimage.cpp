@@ -48,10 +48,9 @@
 namespace pdf
 {
 
-/// PDF Fire: checks the declared size of a raw (Flate/LZW/uncompressed) image against
-/// sane limits and its data, and returns the row stride. Data shorter than the declared
-/// size is completed with zeros (as other readers do) - rows were read past its end.
-static unsigned int validateRawImageData(PDFInteger width, PDFInteger height, unsigned int components, unsigned int bitsPerComponent, QByteArray& data)
+/// PDF Fire: checks the declared size of an image against sane limits, computed in
+/// 64 bits. Returns the row stride.
+static unsigned int validateImageSize(PDFInteger width, PDFInteger height, unsigned int components, unsigned int bitsPerComponent)
 {
     constexpr PDFInteger MAX_IMAGE_SIDE = PDFInteger(1) << 24;
     constexpr PDFInteger MAX_IMAGE_PIXELS = PDFInteger(1) << 30;
@@ -69,12 +68,22 @@ static unsigned int validateRawImageData(PDFInteger width, PDFInteger height, un
         throw PDFRendererException(RenderErrorType::Error, PDFTranslationContext::tr("Image is too large (%1x%2)").arg(width).arg(height));
     }
 
+    return static_cast<unsigned int>(stride);
+}
+
+/// PDF Fire: checks the declared size of a raw (Flate/LZW/uncompressed) image against
+/// sane limits and its data, and returns the row stride. Data shorter than the declared
+/// size is completed with zeros (as other readers do) - rows were read past its end.
+static unsigned int validateRawImageData(PDFInteger width, PDFInteger height, unsigned int components, unsigned int bitsPerComponent, QByteArray& data)
+{
+    const unsigned int stride = validateImageSize(width, height, components, bitsPerComponent);
+    const PDFInteger dataSize = PDFInteger(stride) * height;
     if (data.size() < dataSize)
     {
         data.append(dataSize - data.size(), static_cast<char>(0));
     }
 
-    return static_cast<unsigned int>(stride);
+    return stride;
 }
 
 namespace image
@@ -866,7 +875,12 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
     }
 
     // Fill Mask
-    if (dictionary->hasKey("Mask"))
+    if (imageMask)
+    {
+        // PDF Fire: an image mask can't be masked itself, so these entries are ignored. Masks
+        // referring to each other in a cycle exhausted the stack.
+    }
+    else if (dictionary->hasKey("Mask"))
     {
         const PDFObject& object = document->getObject(dictionary->get("Mask"));
         if (object.isArray())
@@ -876,6 +890,12 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
         }
         else if (object.isStream())
         {
+            // PDF Fire: checked before the mask is read - the image can be its own mask
+            if (!loader.readBooleanFromDictionary(object.getStream()->getDictionary(), "ImageMask", false))
+            {
+                throw PDFRendererException(RenderErrorType::NotImplemented, PDFTranslationContext::tr("Invalid mask image."));
+            }
+
             PDFImage softMaskImage = createImage(document, object.getStream(), PDFColorSpacePointer(new PDFDeviceGrayColorSpace()), false, renderingIntent, errorReporter);
 
             if (softMaskImage.m_imageData.getMaskingType() != PDFImageData::MaskingType::ImageMask ||
@@ -986,7 +1006,14 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
 
     if (imageFilterName == "DCTDecode" || imageFilterName == "DCT")
     {
-        int colorTransform = loader.readIntegerFromDictionary(dictionary, "ColorTransform", -1);
+        // PDF Fire: ColorTransform is a parameter of the filter. It was read from the dictionary
+        // of the image, where Chrome (Skia) writes a meaningless /ColorTransform 0 - pictures
+        // of such documents were displayed with wrong colors (YCbCr shown as RGB).
+        PDFInteger colorTransform = -1;
+        if (filterParamsDictionary)
+        {
+            colorTransform = loader.readIntegerFromDictionary(filterParamsDictionary, "ColorTransform", -1);
+        }
 
         jpeg_decompress_struct codec;
         jpeg_error_mgr errorManager;
@@ -1028,7 +1055,13 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
                 return TRUE;
             }
 
-            return FALSE;
+            // PDF Fire: the data are truncated. Append the end of image marker (as the sources
+            // of libjpeg do), so the decoder finishes the image with the data it has. Without
+            // it, the decoder was suspended and rows were written past the end of the buffer.
+            static constexpr JOCTET END_OF_IMAGE[] = { 0xFF, JPEG_EOI };
+            source->sourceManager.next_input_byte = END_OF_IMAGE;
+            source->sourceManager.bytes_in_buffer = sizeof(END_OF_IMAGE);
+            return TRUE;
         };
 
         auto skipInputDataMethod = [](j_decompress_ptr decompress, long num_bytes)
@@ -1063,6 +1096,17 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
                 colorTransform = codec.Adobe_transform;
             }
 
+            // PDF Fire: check the size before the decoder allocates its memory
+            try
+            {
+                validateImageSize(codec.image_width, codec.image_height, codec.num_components, 8);
+            }
+            catch (const PDFRendererException&)
+            {
+                jpeg_destroy_decompress(&codec);
+                throw;
+            }
+
             // Set the input transform
             if (colorTransform > -1)
             {
@@ -1095,18 +1139,26 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
             const unsigned int height = codec.output_height;
             const unsigned int components = codec.output_components;
             const unsigned int bitsPerComponent =  8;
-            QByteArray buffer(rowStride * height, 0);
+            QByteArray buffer(qsizetype(rowStride) * qsizetype(height), 0);
             JSAMPROW rowData = reinterpret_cast<JSAMPROW>(buffer.data());
 
             while (scanLineCount)
             {
                 JDIMENSION readCount = jpeg_read_scanlines(&codec, samples, 1);
+                if (readCount == 0)
+                {
+                    // PDF Fire: no more rows are available, the rest of the image stays empty
+                    break;
+                }
                 std::memcpy(rowData, samples[0], rowStride);
                 scanLineCount -= readCount;
                 rowData += rowStride;
             }
 
-            jpeg_finish_decompress(&codec);
+            if (scanLineCount == 0)
+            {
+                jpeg_finish_decompress(&codec);
+            }
             image.m_imageData = PDFImageData(components, bitsPerComponent, width, height, rowStride, maskingType, qMove(buffer), qMove(mask), qMove(decode), qMove(matte));
         }
 
@@ -1168,6 +1220,7 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
             imageData.errors.clear();
 
             opj_image_t* jpegImage = nullptr;
+            bool isTooLarge = false;
 
             // Setup the decoder
             if (opj_setup_decoder(codec, &decompressParameters))
@@ -1176,7 +1229,19 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
 
                 if (opj_read_header(opjStream, codec, &jpegImage))
                 {
-                    if (opj_set_decode_area(codec, jpegImage, decompressParameters.DA_x0, decompressParameters.DA_y0, decompressParameters.DA_x1, decompressParameters.DA_y1))
+                    // PDF Fire: check the size before the decoder allocates its memory (it
+                    // uses 32 bits for each component of a pixel)
+                    try
+                    {
+                        validateImageSize(PDFInteger(jpegImage->x1) - PDFInteger(jpegImage->x0), PDFInteger(jpegImage->y1) - PDFInteger(jpegImage->y0), jpegImage->numcomps, 8);
+                    }
+                    catch (const PDFRendererException& exception)
+                    {
+                        isTooLarge = true;
+                        imageData.errors.push_back(exception.getError());
+                    }
+
+                    if (!isTooLarge && opj_set_decode_area(codec, jpegImage, decompressParameters.DA_x0, decompressParameters.DA_y0, decompressParameters.DA_x1, decompressParameters.DA_y1))
                     {
                         if (opj_decode(codec, opjStream, jpegImage))
                         {
@@ -1194,6 +1259,29 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
 
             opjStream = nullptr;
             codec = nullptr;
+
+            // PDF Fire: components have no data, if the decoding failed
+            if (jpegImage)
+            {
+                bool hasData = !isTooLarge && jpegImage->numcomps > 0;
+                for (OPJ_UINT32 i = 0; hasData && i < jpegImage->numcomps; ++i)
+                {
+                    const opj_image_comp_t& component = jpegImage->comps[i];
+                    hasData = component.data && component.w > 0 && component.h > 0 && component.prec > 0 && component.prec < 32;
+                }
+
+                if (!hasData)
+                {
+                    opj_image_destroy(jpegImage);
+                    jpegImage = nullptr;
+
+                    if (!isTooLarge)
+                    {
+                        imageData.errors.push_back(PDFRenderError(RenderErrorType::Error, PDFTranslationContext::tr("Decoding of JPEG 2000 image failed.")));
+                    }
+                    break;
+                }
+            }
 
             // If we have a valid image, then adjust it
             if (jpegImage)
@@ -1216,9 +1304,41 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
                             image.m_colorSpace.reset(new PDFDeviceCMYKColorSpace());
                             break;
 
-                        default:
-                            imageData.errors.push_back(PDFRenderError(RenderErrorType::Error, PDFTranslationContext::tr("Unknown color space for JPEG 2000 image.")));
+                        case OPJ_CLRSPC_UNKNOWN:
+                        case OPJ_CLRSPC_UNSPECIFIED:
+                        {
+                            // PDF Fire: a raw codestream has no color space, use the number of colors
+                            const auto colorCount = std::count_if(jpegImage->comps, jpegImage->comps + jpegImage->numcomps, [](const opj_image_comp_t& component) { return !component.alpha; });
+                            switch (colorCount)
+                            {
+                                case 1:
+                                    image.m_colorSpace.reset(new PDFDeviceGrayColorSpace());
+                                    break;
+
+                                case 3:
+                                    image.m_colorSpace.reset(new PDFDeviceRGBColorSpace());
+                                    break;
+
+                                case 4:
+                                    image.m_colorSpace.reset(new PDFDeviceCMYKColorSpace());
+                                    break;
+
+                                default:
+                                    break;
+                            }
                             break;
+                        }
+
+                        default:
+                            break;
+                    }
+
+                    if (!image.m_colorSpace)
+                    {
+                        // PDF Fire: the color space was used below, even if it was not known
+                        imageData.errors.push_back(PDFRenderError(RenderErrorType::Error, PDFTranslationContext::tr("Unknown color space for JPEG 2000 image.")));
+                        opj_image_destroy(jpegImage);
+                        break;
                     }
 
                     // Jakub Melka: Try to use ICC profile, if image has it
@@ -1320,17 +1440,17 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
                     unsigned int height = h;
                     unsigned int stride = w * components;
 
-                    QByteArray imageDataBuffer(components * width * height, 0);
+                    QByteArray imageDataBuffer(qsizetype(components) * width * height, 0);
                     for (unsigned int row = 0; row < h; ++row)
                     {
                         for (unsigned int col = 0; col < w; ++col)
                         {
                             for (unsigned int componentIndex = 0; componentIndex < components; ++ componentIndex)
                             {
-                                int index = stride * row + col * components + componentIndex;
+                                const qsizetype index = qsizetype(stride) * row + qsizetype(col) * components + componentIndex;
                                 Q_ASSERT(index < imageDataBuffer.size());
 
-                                imageDataBuffer[index] = transformValue(jpegImage->comps[ordinaryComponents[componentIndex]].data[w * row + col]);
+                                imageDataBuffer[index] = transformValue(jpegImage->comps[ordinaryComponents[componentIndex]].data[size_t(w) * row + col]);
                             }
                         }
                     }
@@ -1343,16 +1463,16 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
                     if (hasAlphaChannel && (sMaskInData == 1 || sMaskInData == 2))
                     {
                         const int alphaStride = w;
-                        QByteArray alphaDataBuffer(width * height, 0);
+                        QByteArray alphaDataBuffer(qsizetype(width) * height, 0);
                         const OPJ_UINT32 alphaComponentIndex = alphaComponents.front();
                         for (unsigned int row = 0; row < h; ++row)
                         {
                             for (unsigned int col = 0; col < w; ++col)
                             {
-                                int index = alphaStride * row + col;
+                                const qsizetype index = qsizetype(alphaStride) * row + col;
                                 Q_ASSERT(index < alphaDataBuffer.size());
 
-                                alphaDataBuffer[index] = transformValue(jpegImage->comps[alphaComponentIndex].data[w * row + col]);
+                                alphaDataBuffer[index] = transformValue(jpegImage->comps[alphaComponentIndex].data[size_t(w) * row + col]);
                             }
                         }
 
@@ -1443,7 +1563,8 @@ PDFImage PDFImage::createImage(const PDFDocument* document,
     {
         // We treat data as binary maybe compressed stream (for example by Flate/LZW method), but data can also be not compressed.
         const unsigned int components = static_cast<unsigned int>(colorSpace->getColorComponentCount());
-        const unsigned int bitsPerComponent = static_cast<unsigned int>(loader.readIntegerFromDictionary(dictionary, "BitsPerComponent", 8));
+        // PDF Fire: image mask has always 1 bit, the entry is optional for it (mask of an image was refused without it)
+        const unsigned int bitsPerComponent = static_cast<unsigned int>(loader.readIntegerFromDictionary(dictionary, "BitsPerComponent", imageMask ? 1 : 8));
         const PDFInteger width = loader.readIntegerFromDictionary(dictionary, "Width", 0);
         const PDFInteger height = loader.readIntegerFromDictionary(dictionary, "Height", 0);
 

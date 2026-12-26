@@ -483,8 +483,15 @@ PDFOptionalContentMembershipObject PDFOptionalContentMembershipObject::create(co
             // Parse visibility expression
 
             std::set<PDFObjectReference> usedReferences;
-            std::function<std::unique_ptr<Node>(const PDFObject&)> parseNode = [document, &parseNode, &usedReferences](const PDFObject& nodeObject) -> std::unique_ptr<Node>
+            std::function<std::unique_ptr<Node>(const PDFObject&, int)> parseNode = [document, &parseNode, &usedReferences](const PDFObject& nodeObject, int depth) -> std::unique_ptr<Node>
             {
+                // PDF Fire: a very deep expression overflowed the stack
+                constexpr int MAXIMAL_EXPRESSION_DEPTH = 256;
+                if (depth > MAXIMAL_EXPRESSION_DEPTH)
+                {
+                    throw PDFException(PDFTranslationContext::tr("Invalid optional content visibility expression."));
+                }
+
                 const PDFObject& dereferencedNodeObject = document->getObject(nodeObject);
                 if (dereferencedNodeObject.isArray())
                 {
@@ -538,7 +545,7 @@ PDFOptionalContentMembershipObject PDFOptionalContentMembershipObject::create(co
                     operands.reserve(array->getCount());
                     for (size_t i = 1, count = array->getCount(); i < count; ++i)
                     {
-                        operands.push_back(parseNode(array->getItem(i)));
+                        operands.push_back(parseNode(array->getItem(i), depth + 1));
                     }
 
                     return std::unique_ptr<Node>(new OperatorNode(operatorType, qMove(operands)));
@@ -555,7 +562,7 @@ PDFOptionalContentMembershipObject PDFOptionalContentMembershipObject::create(co
                 }
             };
 
-            result.m_expression = parseNode(dictionary->get("VE"));
+            result.m_expression = parseNode(dictionary->get("VE"), 0);
         }
         else
         {

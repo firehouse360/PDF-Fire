@@ -75,6 +75,8 @@
 #include <functional>
 #include <limits>
 
+#include "pdffirelinksafety.h"
+
 #include "pdfdbgheap.h"
 
 namespace pdfviewer
@@ -1544,7 +1546,7 @@ void PDFSidebarWidget::openAttachment(const pdf::PDFFileSpecification* fileSpeci
     }
 
     const QString message = tr("Would you like to open attachment '%1' using the associated application?").arg(fileName);
-    if (QMessageBox::question(this, tr("Open Attachment"), message) != QMessageBox::Yes)
+    if (!askPlainTextQuestion(this, tr("Open Attachment"), message))
     {
         return;
     }
@@ -1572,7 +1574,7 @@ void PDFSidebarWidget::openAttachment(const pdf::PDFFileSpecification* fileSpeci
 
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(attachmentFileName)))
     {
-        QMessageBox::warning(this, tr("Open Attachment"), tr("Opening attachment '%1' failed.").arg(fileName));
+        showPlainTextWarning(this, tr("Open Attachment"), tr("Opening attachment '%1' failed.").arg(fileName));
     }
 }
 
@@ -1599,7 +1601,7 @@ void PDFSidebarWidget::onSignatureCustomContextMenuRequested(const QPoint& pos)
 
                 auto addCertificate = [this, info]()
                 {
-                    if (QMessageBox::question(this, tr("Add to Trusted Certificate Store"), tr("Are you sure want to add '%1' to the trusted certificate store?").arg(info.getName(pdf::PDFCertificateInfo::CommonName))) == QMessageBox::Yes)
+                    if (askPlainTextQuestion(this, tr("Add to Trusted Certificate Store"), tr("Are you sure want to add '%1' to the trusted certificate store?").arg(info.getName(pdf::PDFCertificateInfo::CommonName))))
                     {
                         if (!m_certificateStore->add(pdf::PDFCertificateEntry::EntryType::User, info))
                         {

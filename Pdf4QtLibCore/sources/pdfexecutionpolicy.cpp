@@ -124,6 +124,14 @@ void PDFExecutionPolicy::endProcessingContentStream()
 
 void PDFExecutionPolicy::finalize()
 {
+    // PDF Fire (upstream 2.0): the jobs of the global pool first. A job still running in the
+    // destructor of QGuiApplication can use the thread pool of Qt GUI, which is deleted there -
+    // a crash at the end of the program.
+    if (QThreadPool* globalPool = QThreadPool::globalInstance())
+    {
+        globalPool->waitForDone();
+    }
+
     s_execution_policy.auxiliary.waitForDone();
     s_execution_policy.primary.waitForDone();
 }

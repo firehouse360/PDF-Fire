@@ -2304,6 +2304,14 @@ void PDFDocumentBuilder::removeAnnotation(PDFObjectReference page, PDFObjectRefe
             const PDFObject& popupObject = dictionary->get("Popup");
             if (popupObject.isReference() && !removedAnnotations.count(popupObject.getReference()))
             {
+                // PDF Fire (upstream 2.0): a damaged file can have a page or the catalog here,
+                // which would be removed from the document
+                const PDFDictionary* popupDictionary = m_storage.getDictionaryFromObject(popupObject);
+                if (!popupDictionary || loader.readNameFromDictionary(popupDictionary, "Subtype") != "Popup")
+                {
+                    continue;
+                }
+
                 removedAnnotations.insert(popupObject.getReference());
                 isModified = true;
             }

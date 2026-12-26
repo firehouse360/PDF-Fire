@@ -79,7 +79,8 @@ private:
     static void parseImpl(const PDFObjectStorage* storage,
                           PDFOutlineItem* parent,
                           PDFObjectReference currentItem,
-                          std::set<PDFObjectReference>& visitedOutlineItems);
+                          std::set<PDFObjectReference>& visitedOutlineItems,
+                          int depth);
 
     QString m_title;
     std::vector<QSharedPointer<PDFOutlineItem>> m_children;

@@ -380,6 +380,18 @@ if(NOT PDF4QT_BUILD_ONLY_CORE_LIBRARY)
     add_test(UnitTestsFireComments "${CMAKE_BINARY_DIR}/${PDF4QT_INSTALL_BIN_DIR}/UnitTestsFireComments")
     set_tests_properties(UnitTestsFireComments PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+    # PDF Fire: addresses of the links, which can be opened
+    add_executable(UnitTestsLinkSafety tst_linksafetytest.cpp)
+    target_link_libraries(UnitTestsLinkSafety PRIVATE Qt6::Widgets Qt6::Test)
+    target_include_directories(UnitTestsLinkSafety PRIVATE ${CMAKE_SOURCE_DIR}/Pdf4QtLibGui)
+    set_target_properties(UnitTestsLinkSafety PROPERTIES
+        WIN32_EXECUTABLE OFF
+        MACOSX_BUNDLE OFF
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${PDF4QT_INSTALL_BIN_DIR}
+    )
+    add_test(UnitTestsLinkSafety "${CMAKE_BINARY_DIR}/${PDF4QT_INSTALL_BIN_DIR}/UnitTestsLinkSafety")
+    set_tests_properties(UnitTestsLinkSafety PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     # PDF Fire: the natural voices
     add_executable(UnitTestsNaturalSpeech tst_naturalspeechtest.cpp)
     target_link_libraries(UnitTestsNaturalSpeech PRIVATE Pdf4QtLibGui Pdf4QtLibWidgets Pdf4QtLibCore Qt6::Widgets Qt6::Test)

@@ -75,6 +75,13 @@ PDFForm PDFForm::parse(const PDFDocument* document, PDFObject object)
             {
                 const PDFDictionary* annotationDictionary = document->getDictionaryFromObject(document->getObjectByReference(annotationReference));
 
+                if (!annotationDictionary)
+                {
+                    // PDF Fire: the page refers to a missing (or invalid) annotation - it crashed
+                    // the application, when a document with a form was opened
+                    continue;
+                }
+
                 if (form.m_widgetToFormField.count(annotationReference))
                 {
                     // This widget/form field is already present

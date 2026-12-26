@@ -69,7 +69,15 @@ public:
     inline void mark(PDFObjectReference reference) { m_markedReferences.insert(reference); }
     inline void unmark(PDFObjectReference reference) { m_markedReferences.erase(reference); }
 
+    /// PDF Fire: marks an object as read, returns false, if it was read already. Unlike
+    /// the function mark, this lasts for the whole life of the context.
+    inline bool markRead(PDFObjectReference reference) { return m_readReferences.insert(reference).second; }
+
+    /// PDF Fire: current depth of a recursive reading
+    int depth = 0;
+
 private:
+    std::set<PDFObjectReference> m_readReferences;
     std::set<PDFObjectReference> m_markedReferences;
 };
 

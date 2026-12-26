@@ -42,6 +42,10 @@ namespace pdf
 // document crashed the application. The nesting of content streams is limited.
 static constexpr int MAXIMAL_CONTENT_NESTING_LEVEL = 32;
 
+// PDF Fire: contents nested in at least DEEP_CONTENT_NESTING_LEVEL others are counted
+static constexpr int DEEP_CONTENT_NESTING_LEVEL = 4;
+static constexpr int MAXIMAL_DEEP_CONTENT_COUNT = 100000;
+
 // Graphic state operators - mapping from PDF name to the enum, splitted into groups.
 // Please see Table 4.1 in PDF Reference 1.7, chapter 4.1 - Graphic Objects.
 //
@@ -827,6 +831,10 @@ void PDFPageContentProcessor::processForm(const QTransform& matrix,
         m_errorList.push_back(PDFRenderError(RenderErrorType::Error, PDFTranslationContext::tr("Forms are nested too deep (a form draws itself) - the rest is not drawn.")));
         return;
     }
+    if (!isNestedContentAllowed())
+    {
+        return;
+    }
     PDFTemporaryValueChange formNestingGuard(&m_formNestingLevel, m_formNestingLevel + 1);
 
     PDFPageContentProcessorStateGuard guard(this);
@@ -1204,6 +1212,11 @@ void PDFPageContentProcessor::processTillingPatternPainting(const PDFTilingPatte
     {
         for (PDFInteger row = 0; row < rows; ++row)
         {
+            if (!isNestedContentAllowed(10))
+            {
+                return;
+            }
+
             PDFPageContentProcessorGraphicStateSaveRestoreGuard guard3(this);
 
             QTransform transformationMatrix = baseTransformationMatrix;
@@ -2183,9 +2196,66 @@ void PDFPageContentProcessor::operatorSaveGraphicState()
     performSaveGraphicState(ProcessOrder::AfterOperation);
 }
 
+size_t PDFPageContentProcessor::beginGuardedGraphicState(size_t* previousStackFloor)
+{
+    const size_t stackDepth = m_stack.size();
+    operatorSaveGraphicState();
+    *previousStackFloor = m_stackFloor;
+    m_stackFloor = m_stack.size();
+    return stackDepth;
+}
+
+void PDFPageContentProcessor::endGuardedGraphicState(size_t stackDepth, size_t previousStackFloor) noexcept
+{
+    m_stackFloor = previousStackFloor;
+
+    // This is called from destructors, so nothing can be thrown
+    auto invoke = [this](auto&& function)
+    {
+        try
+        {
+            function();
+        }
+        catch (const PDFException& exception)
+        {
+            m_errorList.append(PDFRenderError(RenderErrorType::Error, exception.getMessage()));
+        }
+        catch (const PDFRendererException& exception)
+        {
+            m_errorList.append(exception.getError());
+        }
+    };
+
+    while (m_stack.size() > stackDepth)
+    {
+        invoke([this]() { performRestoreGraphicState(ProcessOrder::BeforeOperation); });
+        m_graphicState = m_stack.top();
+        m_stack.pop();
+        invoke([this]() { updateGraphicState(); });
+        invoke([this]() { performRestoreGraphicState(ProcessOrder::AfterOperation); });
+    }
+}
+
+bool PDFPageContentProcessor::isNestedContentAllowed(int weight)
+{
+    if (m_formNestingLevel < DEEP_CONTENT_NESTING_LEVEL)
+    {
+        return true;
+    }
+
+    if (m_deepContentCount >= MAXIMAL_DEEP_CONTENT_COUNT)
+    {
+        reportRenderErrorOnce(RenderErrorType::Error, PDFTranslationContext::tr("The page draws too many nested contents - the rest is not drawn."));
+        return false;
+    }
+
+    m_deepContentCount += weight;
+    return true;
+}
+
 void PDFPageContentProcessor::operatorRestoreGraphicState()
 {
-    if (m_stack.empty())
+    if (m_stack.size() <= m_stackFloor)
     {
         throw PDFRendererException(RenderErrorType::Error, PDFTranslationContext::tr("Trying to restore graphic state more times than it was saved."));
     }
@@ -3480,6 +3550,10 @@ void PDFPageContentProcessor::drawText(const TextSequence& textSequence)
                     {
                         throw PDFRendererException(RenderErrorType::Error, PDFTranslationContext::tr("Type 3 glyphs are nested too deep (a glyph draws itself)."));
                     }
+                    if (!isNestedContentAllowed())
+                    {
+                        break;
+                    }
                     PDFTemporaryValueChange contentNestingGuard(&m_formNestingLevel, m_formNestingLevel + 1);
 
                     PDFPageContentProcessorStateGuard guard2(this);
@@ -4098,7 +4172,7 @@ PDFPageContentProcessor::PDFPageContentProcessorStateGuard::PDFPageContentProces
     m_patternDictionary(processor->m_patternDictionary),
     m_procedureSets(processor->m_procedureSets)
 {
-    m_processor->operatorSaveGraphicState();
+    m_stackDepth = m_processor->beginGuardedGraphicState(&m_previousStackFloor);
 }
 
 PDFPageContentProcessor::PDFPageContentProcessorStateGuard::~PDFPageContentProcessorStateGuard()
@@ -4113,7 +4187,7 @@ PDFPageContentProcessor::PDFPageContentProcessorStateGuard::~PDFPageContentProce
     m_processor->m_patternDictionary = m_patternDictionary;
     m_processor->m_procedureSets = m_procedureSets;
 
-    m_processor->operatorRestoreGraphicState();
+    m_processor->endGuardedGraphicState(m_stackDepth, m_previousStackFloor);
 }
 
 PDFPageContentProcessor::PDFTransparencyGroupGuard::PDFTransparencyGroupGuard(PDFPageContentProcessor* processor, PDFTransparencyGroup&& group) :

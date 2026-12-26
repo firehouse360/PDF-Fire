@@ -588,6 +588,13 @@ PDFStructureTree PDFStructureTree::parse(const PDFObjectStorage* storage, PDFObj
                             {
                                 references.emplace_back(objectInArray.getReference());
                             }
+                            else
+                            {
+                                // PDF Fire (upstream 2.0): the index is the MCID, so an item, which
+                                // is not a reference (null), must keep its place - before, the
+                                // text after it was given to a wrong element
+                                references.emplace_back();
+                            }
                         }
 
                         return ParentTreeParseEntry{ id, qMove(references) };
@@ -699,6 +706,14 @@ PDFStructureItem::Type PDFStructureItem::getTypeFromName(const QByteArray& name)
 
 void PDFStructureItem::parseKids(const PDFObjectStorage* storage, PDFStructureItem* parentItem, const PDFDictionary* dictionary, PDFMarkedObjectsContext* context)
 {
+    // PDF Fire: a very deep structure tree overflowed the stack
+    constexpr int MAXIMAL_STRUCTURE_TREE_DEPTH = 512;
+    if (context->depth >= MAXIMAL_STRUCTURE_TREE_DEPTH)
+    {
+        return;
+    }
+    PDFTemporaryValueChange depthGuard(&context->depth, context->depth + 1);
+
     PDFObject kids = dictionary->get("K");
     if (kids.isArray())
     {
@@ -805,6 +820,12 @@ PDFStructureItemPointer PDFStructureElement::parseElement(const PDFObjectStorage
 
     if (auto lock = PDFMarkedObjectsLock(context, object))
     {
+        // PDF Fire: an element has one parent; elements listed several times multiplied on each level
+        if (object.isReference() && !context->markRead(object.getReference()))
+        {
+            return pointer;
+        }
+
         if (const PDFDictionary* dictionary = storage->getDictionaryFromObject(object))
         {
             PDFStructureElement* item = new PDFStructureElement(parent, root);

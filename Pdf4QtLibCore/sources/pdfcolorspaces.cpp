@@ -1318,7 +1318,7 @@ bool PDFAbstractColorSpace::transform(const PDFAbstractColorSpace* source,
     {
         case pdf::PDFAbstractColorSpace::ColorSpace::CalGray:
         {
-            const PDFCalGrayColorSpace* calGrayColorSpace = static_cast<const PDFCalGrayColorSpace*>(source);
+            const PDFCalGrayColorSpace* calGrayColorSpace = static_cast<const PDFCalGrayColorSpace*>(target); // PDF Fire: was source - a wrong type
             const PDFColorComponent gamma = 1.0 / calGrayColorSpace->getGamma();
 
             auto outputIt = output.begin();
@@ -1343,7 +1343,7 @@ bool PDFAbstractColorSpace::transform(const PDFAbstractColorSpace* source,
 
         case pdf::PDFAbstractColorSpace::ColorSpace::CalRGB:
         {
-            const PDFCalRGBColorSpace* calRGBColorSpace = static_cast<const PDFCalRGBColorSpace*>(source);
+            const PDFCalRGBColorSpace* calRGBColorSpace = static_cast<const PDFCalRGBColorSpace*>(target); // PDF Fire: was source - a wrong type
             const PDFColor3 gammaForward = calRGBColorSpace->getGamma();
             const PDFColorComponentMatrix_3x3 matrixForward = calRGBColorSpace->getMatrix();
             const PDFColor3 gammaInverse = PDFColor3{ 1.0f / gammaForward[0], 1.0f / gammaForward[1], 1.0f / gammaForward[2] };

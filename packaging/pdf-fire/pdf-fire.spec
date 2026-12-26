@@ -4,14 +4,14 @@
 # against Fedora's own Qt and libraries, stages `cmake --install` under /opt/pdf-fire, and then
 # runs rpmbuild on this spec in the same container with the stage passed in:
 #
-#   rpmbuild -bb pdf-fire.spec --define "pdffire_stage <dir>" --define "pdffire_version 0.1.16" \
+#   rpmbuild -bb pdf-fire.spec --define "pdffire_stage <dir>" --define "pdffire_version 0.1.17" \
 #            --define "pdffire_engine 1.6.0.0" --define "pdffire_private_libs <regex>"
 #
 # Everything private lives in /opt/pdf-fire (the programs carry RPATH $ORIGIN/../lib), the same
 # layout as the .deb from scripts/make-deb.sh, so nothing collides with a Fedora pdf4qt package.
 # The package is left UNSIGNED on purpose — signing is a separate step.
 
-%{!?pdffire_version: %global pdffire_version 0.1.16}
+%{!?pdffire_version: %global pdffire_version 0.1.17}
 %{!?pdffire_engine: %global pdffire_engine 1.6.0.0}
 %{!?pdffire_stage: %{error:pdffire_stage is not set - build with scripts/make-rpm.sh}}
 
@@ -109,6 +109,19 @@ exit 0
 %{_datadir}/icons/hicolor/*/apps/pdf-fire.*
 
 %changelog
+* Sat Dec 26 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.17-1
+- Fixed: JPEG pictures in PDFs made by Chrome could show wrong colors (teal and pink).
+- Fixed: pictures with a one-bit transparency mask could be missing, and some PDFs compressed with
+  Ghostscript opened with blank pages.
+- Security: a JPEG picture that ends too early could overwrite memory. Damaged pictures, forms and
+  gradients no longer crash the program or use up the memory.
+- Fixed: a damaged file with saved changes could open in its old version; now the last one opens.
+- Fixed: pages extracted from a document could still carry the form values, and with PageMaster and
+  PdfTool the whole content, of the pages left out.
+- Security: a tiny hostile file could end the program when it was opened (outlines, name trees,
+  layers, forms). Several of these fixes follow the work of PDF4QT 2.0.
+- Security: the question before a link opens always shows the plain address; only web, e-mail and
+  phone links are opened.
 * Sun Dec 06 2026 PDF Fire <pdffire.constant740@passmail.net> - 0.1.16-1
 - Fixed: some embedded fonts (for example PDFs printed from Chrome with variable fonts) showed white
   slivers and spikes inside the letters. Glyphs are now filled with the font's own (nonzero) rule.

@@ -79,6 +79,8 @@
 #include <QProgressDialog>
 #include <QThread>
 
+#include "pdffirelinksafety.h"
+
 #include "pdfdbgheap.h"
 
 #ifdef Q_OS_WIN
@@ -951,7 +953,7 @@ void PDFProgramController::onActionTriggered(const pdf::PDFAction* action)
                 if (!winSpecification.file.isEmpty())
                 {
                     QString message = tr("Would you like to launch application '%1' in working directory '%2' with parameters '%3'?").arg(QString::fromLatin1(winSpecification.file), QString::fromLatin1(winSpecification.directory), QString::fromLatin1(winSpecification.parameters));
-                    if (QMessageBox::question(m_mainWindow, tr("Launch application"), message) == QMessageBox::Yes)
+                    if (askPlainTextQuestion(m_mainWindow, tr("Launch application"), message))
                     {
                         auto getStringOrNULL = [](const QByteArray& array) -> LPCSTR
                         {
@@ -979,7 +981,7 @@ void PDFProgramController::onActionTriggered(const pdf::PDFAction* action)
                 if (!plaftormFileName.isEmpty())
                 {
                     QString message = tr("Would you like to launch application '%1'?").arg(plaftormFileName);
-                    if (QMessageBox::question(m_mainWindow, tr("Launch application"), message) == QMessageBox::Yes)
+                    if (askPlainTextQuestion(m_mainWindow, tr("Launch application"), message))
                     {
                         const HINSTANCE result = ::ShellExecuteW(NULL, NULL, plaftormFileName.toStdWString().c_str(), NULL, NULL, SW_SHOWNORMAL);
                         if (result <= HINSTANCE(32))
@@ -1007,13 +1009,22 @@ void PDFProgramController::onActionTriggered(const pdf::PDFAction* action)
                 const pdf::PDFActionURI* typedAction = dynamic_cast<const pdf::PDFActionURI*>(currentAction);
                 QByteArray URI = m_pdfDocument->getCatalog()->getBaseURI() + typedAction->getURI();
                 QString urlString = QString::fromUtf8(URI);
-                QString message = tr("Would you like to open URL '%1'?").arg(urlString);
-                if (QMessageBox::question(m_mainWindow, tr("Open URL"), message) == QMessageBox::Yes)
+
+                // PDF Fire: only web, mail and phone links are opened, the address is displayed as it is
+                const QUrl url = getSafeLinkUrl(urlString);
+                if (!url.isValid())
                 {
-                    if (!QDesktopServices::openUrl(QUrl(urlString)))
+                    showPlainTextWarning(m_mainWindow, tr("Open URL"), tr("The link '%1' was not opened. For your safety, only web, e-mail and phone links are opened from a document.").arg(urlString));
+                    break;
+                }
+
+                QString message = tr("Would you like to open URL '%1'?").arg(url.toDisplayString());
+                if (askPlainTextQuestion(m_mainWindow, tr("Open URL"), message))
+                {
+                    if (!QDesktopServices::openUrl(url))
                     {
                         // Error occured
-                        QMessageBox::warning(m_mainWindow, tr("Open URL"), tr("Opening url '%1' failed.").arg(urlString));
+                        showPlainTextWarning(m_mainWindow, tr("Open URL"), tr("Opening url '%1' failed.").arg(url.toDisplayString()));
                     }
                 }
 

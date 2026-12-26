@@ -24,6 +24,7 @@
 #include "pdfdocumentbuilder.h"
 #include "pdfdocumentreader.h"
 #include "pdfdocumentwriter.h"
+#include "pdfdocumentmanipulator.h"
 #include "pdfoutline.h"
 
 #include <QtTest>
@@ -40,6 +41,8 @@ private slots:
     void insertBlankPage();
     void deletePages();
     void deletedPageIsNotInTheSavedFile();
+    void removedPageLeavesNothing_data();
+    void removedPageLeavesNothing();
     void deleteAllPagesIsRefused();
     void extractPages();
     void rotatePages();
@@ -172,6 +175,77 @@ void PageOperationsTest::deletedPageIsNotInTheSavedFile()
     QVERIFY(saved.contains(marker(1)));
     QVERIFY(!saved.contains(marker(2)));
     QVERIFY(saved.contains(marker(3)));
+}
+
+void PageOperationsTest::removedPageLeavesNothing_data()
+{
+    QTest::addColumn<bool>("isPageMaster");
+    QTest::newRow("delete pages") << false;
+    QTest::newRow("PageMaster") << true;
+}
+
+void PageOperationsTest::removedPageLeavesNothing()
+{
+    QFETCH(bool, isPageMaster);
+
+    // Two pages, the first one is kept. SECRET is only on the second one, KEEP is on the first one.
+    // The first page has a link to the second one.
+    const QList<QByteArray> objects{
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R /StructTreeRoot 14 0 R /Names << /Dests << /Names [(d) [4 0 R /Fit]] >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 500] /Annots [6 0 R 7 0 R 9 0 R] /Contents 12 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 500] /Annots [8 0 R 10 0 R 11 0 R] /Contents 13 0 R >>",
+        "<< /Fields [7 0 R 8 0 R 15 0 R 16 0 R] /CO [7 0 R 8 0 R] /XFA (SECRET-XFA) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [4 0 R /Fit] >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /FT /Tx /T (k) /V (KEEP-FIELD) >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /FT /Tx /T (s) /V (SECRET-FIELD) >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /Parent 15 0 R >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /Parent 15 0 R /MK << /CA (SECRET-KID) >> >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 9 9] /Parent 16 0 R >>",
+        "<< /Length 15 >>\nstream\n(KEEP-PAGE) Tj \nendstream",
+        "<< /Length 17 >>\nstream\n(SECRET-PAGE) Tj \nendstream",
+        "<< /Type /StructTreeRoot /K [17 0 R 18 0 R] >>",
+        "<< /FT /Tx /T (both) /V (KEEP-SHARED) /Kids [9 0 R 10 0 R] >>",
+        "<< /FT /Tx /T (parent) /V (SECRET-PARENT) /Kids [11 0 R] >>",
+        "<< /S /P /Pg 3 0 R /ActualText (KEEP-TEXT) >>",
+        "<< /S /P /Pg 4 0 R /ActualText (SECRET-TEXT) >>" };
+
+    QByteArray pdf = "%PDF-1.7\n";
+    QByteArray table;
+    for (int i = 0; i < objects.size(); ++i)
+    {
+        table += QByteArray::number(pdf.size()).rightJustified(10, '0') + " 00000 n \n";
+        pdf += QByteArray::number(i + 1) + " 0 obj\n" + objects[i] + "\nendobj\n";
+    }
+    const QByteArray size = QByteArray::number(objects.size() + 1);
+    const QByteArray offset = QByteArray::number(pdf.size());
+    pdf += "xref\n0 " + size + "\n0000000000 65535 f \n" + table + "trailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" + offset + "\n%%EOF\n";
+
+    const PDFDocument document = read(pdf);
+    QCOMPARE(pageWidths(document), (std::vector<int>{ 100, 200 }));
+
+    PDFDocument result;
+    if (isPageMaster)
+    {
+        PDFDocumentManipulator manipulator;
+        manipulator.addDocument(1, &document);
+        PDFDocumentManipulator::AssembledPages pages = PDFDocumentManipulator::createAllDocumentPages(1, &document);
+        pages.pop_back();
+        QVERIFY(manipulator.assemble(pages));
+        result = manipulator.takeAssembledDocument();
+    }
+    else
+    {
+        QVERIFY(PDFPageOperations::extractPages(&document, { 0 }, &result));
+    }
+
+    const QByteArray saved = write(result);
+    QCOMPARE(pageWidths(read(saved)), (std::vector<int>{ 100 }));
+    QVERIFY2(!saved.contains("SECRET"), saved.constData());
+    QVERIFY(saved.contains("KEEP-PAGE"));
+    QVERIFY(saved.contains("KEEP-FIELD"));
+    QVERIFY(saved.contains("KEEP-SHARED"));
+    QCOMPARE(saved.contains("KEEP-TEXT"), !isPageMaster); // PageMaster removes the structure tree
 }
 
 void PageOperationsTest::deleteAllPagesIsRefused()
